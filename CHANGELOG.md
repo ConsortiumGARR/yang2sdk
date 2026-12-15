@@ -7,6 +7,8 @@ documented — a date-versioned scheme carries no compatibility promise.
 
 ## [Unreleased]
 
+## [2026.12.15] - 2026-12-15
+
 ### Added
 
 - **`yang-downloader` asks for what `.env` does not provide.** At a terminal it
