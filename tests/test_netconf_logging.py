@@ -26,7 +26,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from lxml import etree  # ty: ignore[unresolved-import] - lxml ships no stubs
+from lxml import etree  # ty: ignore[missing-module-member] - lxml ships no stubs
 from ncclient.operations import RPCError
 
 from yang2sdk import layout

@@ -394,7 +394,9 @@ def _require_complete_for_replace(data, allow_partial: bool, model_cls=None) -> 
     """
     if allow_partial:
         return
-    if not hasattr(data, "model_fields"):
+    # `model_fields` is read off the class: instance access is deprecated
+    # since pydantic 2.11 (removed in V3) and warned on every replace().
+    if not hasattr(type(data), "model_fields"):
         # `replace()` accepts a dict or an XML/JSON string exactly as readily
         # as a model, and the caller coerces it *after* this guard runs. Left
         # uncoerced, a plain dict raised an opaque
@@ -423,7 +425,7 @@ def _require_complete_for_replace(data, allow_partial: bool, model_cls=None) -> 
     # risk, and `nc_operation` is an attribute rather than a data node.
     unset = [
         name
-        for name, info in data.model_fields.items()
+        for name, info in type(data).model_fields.items()
         if name != "nc_operation"
         and name not in data.model_fields_set
         and (info.json_schema_extra or {}).get("is_config") is not False

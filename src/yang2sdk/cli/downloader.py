@@ -14,7 +14,7 @@ from yang2sdk.cli.features import (
 
 try:
     from dotenv import load_dotenv
-    from lxml import etree  # ty: ignore[unresolved-import] - lxml ships no stubs
+    from lxml import etree  # ty: ignore[missing-module-member] - lxml ships no stubs
     from ncclient import manager
 except ImportError as e:
     raise ImportError(
@@ -110,6 +110,39 @@ def _revision_key(version: str) -> tuple:
     except ValueError:
         time = (0, 0, 0)
     return (1, date, time, version)
+
+
+def _parse_yang(text: str):
+    """Parse a YANG text with pyang's own parser; None if it does not parse.
+
+    pyang's tokenizer, not a regex, so an `include` inside a comment or a
+    quoted description is not mistaken for a statement.
+    """
+    from pyang import context, repository, yang_parser
+
+    ctx = context.Context(repository.FileRepository(""))
+    return yang_parser.YangParser().parse(ctx, "<get-schema>", text)
+
+
+def _included_submodules(text: str) -> list[tuple[str, str | None]]:
+    """Return ``(submodule, revision-date or None)`` per `include` statement."""
+    stmt = _parse_yang(text)
+    if stmt is None:
+        return []
+    found = []
+    for inc in stmt.search("include"):
+        rev = inc.search_one("revision-date")
+        found.append((inc.arg, rev.arg if rev is not None else None))
+    return found
+
+
+def _newest_revision(text: str) -> str | None:
+    """Newest `revision` argument of a YANG text, or None if it has none."""
+    stmt = _parse_yang(text)
+    if stmt is None:
+        return None
+    revisions = [r.arg for r in stmt.search("revision") if r.arg]
+    return max(revisions, key=_revision_key) if revisions else None
 
 
 class YangDownloader:
@@ -279,7 +312,11 @@ class YangDownloader:
                 # validation locally. Keep only the newest revision per module
                 # and say which older ones were dropped.
                 newest: dict[str, tuple[str, str]] = {}
-                undated: list[tuple[str, str]] = []
+                # An ordered set: the schema list carries one entry per
+                # *format* (RFC 6022 Sec 2.1.3 keys it by identifier, version
+                # and format), so an undated module listed as both yang and
+                # yin used to be fetched and written twice.
+                undated: dict[str, None] = {}
                 for schema in schemas:
                     name_el = schema.find(
                         "{urn:ietf:params:xml:ns:yang:ietf-netconf-monitoring}identifier"
@@ -292,7 +329,7 @@ class YangDownloader:
                     name = name_el.text
                     version = ver_el.text if ver_el is not None else None
                     if version is None:
-                        undated.append((name, name))
+                        undated.setdefault(name)
                         continue
                     current = newest.get(name)
                     if current is None or _revision_key(version) > _revision_key(
@@ -325,8 +362,9 @@ class YangDownloader:
                 wanted: list[tuple[str, str | None, str]] = [
                     (n, v, f"{n}@{v}.yang") for n, (v, _) in newest.items()
                 ]
-                wanted += [(n, None, f"{n}.yang") for n, _ in undated]
+                wanted += [(n, None, f"{n}.yang") for n in undated if n not in newest]
 
+                fetched: list[str] = []
                 for name, version, filename in wanted:
                     filepath = self.output_dir / filename
 
@@ -335,6 +373,7 @@ class YangDownloader:
                         filepath.write_text(content, encoding="utf-8")
                         print(f"[+] Saved: {filepath}")
                         saved += 1
+                        fetched.append(content)
                     except Exception:
                         # Broad: one broken schema must not abort the whole
                         # extraction. logger.exception records the traceback,
@@ -342,6 +381,47 @@ class YangDownloader:
                         logger.exception(f"Failed to fetch {name}")
                         print(f"[!] Failed to fetch {name}")
                         failed.append(name)
+
+                # RFC 7950 Sec 7.1.6 / 7.2: a module cannot be compiled
+                # without the submodules it `include`s. A server need not list
+                # those submodules in netconf-state/schemas, but <get-schema>
+                # (RFC 6022 Sec 3.1) still serves them. Measured on
+                # ghcr.io/notconf/notconf-cisco-xr:762 (image rebuilt
+                # 2026-11-24): 0 of 433 submodules listed there, while
+                # ietf-yang-library lists all of them and get-schema returns
+                # each one -- so every Cisco module with an `include` was
+                # saved uncompilable (pyang MODULE_NOT_FOUND). Follow the
+                # include closure, nested includes included.
+                known = set(newest) | set(undated)
+                extra = 0
+                while fetched:
+                    for sub, rev in _included_submodules(fetched.pop()):
+                        if sub in known:
+                            continue
+                        known.add(sub)
+                        try:
+                            # No revision-date: omit `version`, the server
+                            # then returns the one it has (RFC 6022 Sec 3.1).
+                            content = m.get_schema(identifier=sub, version=rev).data
+                        except Exception:
+                            logger.exception(f"Failed to fetch submodule {sub}")
+                            print(f"[!] Failed to fetch included submodule {sub}")
+                            failed.append(sub)
+                            continue
+                        rev = rev or _newest_revision(content)
+                        filepath = self.output_dir / (
+                            f"{sub}@{rev}.yang" if rev else f"{sub}.yang"
+                        )
+                        filepath.write_text(content, encoding="utf-8")
+                        print(f"[+] Saved included submodule: {filepath}")
+                        saved += 1
+                        extra += 1
+                        fetched.append(content)
+                if extra:
+                    print(
+                        f"[*] {extra} included submodule(s) not listed in "
+                        "netconf-state/schemas were fetched by name."
+                    )
 
             print(f"[*] Extraction finished: {saved} saved, {len(failed)} failed")
             if saved == 0 and failed:

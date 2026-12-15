@@ -335,7 +335,7 @@ def test_state_data_is_stripped_from_write_bodies(srl_client):
     `to_xml_payload()` builds for edit-config must not carry `config false`
     state, even when the model was filled from a content='all' read.
     """
-    from lxml import etree  # ty: ignore[unresolved-import] - lxml stubs (cf. src/)
+    from lxml import etree  # ty: ignore[missing-module-member] - lxml stubs (cf. src/)
 
     target = _first_interface_list(srl_client)
     if target is None:

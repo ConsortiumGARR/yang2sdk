@@ -27,7 +27,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from lxml import etree  # ty: ignore[unresolved-import] - lxml ships no stubs
+from lxml import etree  # ty: ignore[missing-module-member] - lxml ships no stubs
 
 pytestmark = pytest.mark.integration
 

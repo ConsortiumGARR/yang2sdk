@@ -92,6 +92,46 @@ documented — a date-versioned scheme carries no compatibility promise.
 - The root picker looked for modules in `temp/yang_modules/` instead of
   `temp/yang_modules/$DEVICE_NAME` when `--device` was omitted, although the
   compiler itself already defaulted `--device` to `$DEVICE_NAME`.
+- **`yang-downloader` saved modules without the submodules they `include`.**
+  It fetched only the names listed in `netconf-state/schemas`, and a server
+  need not list submodules there: `ghcr.io/notconf/notconf-cisco-xr:762`
+  lists 0 of its 433, while `<get-schema>` (RFC 6022 §3.1) serves every one.
+  Each module with an `include` was therefore saved uncompilable (pyang
+  `MODULE_NOT_FOUND`), which is what turned the four nightly cisco-xr shards
+  red from 2026-11-18. The downloader now follows the `include` closure
+  (nested includes too, RFC 7950 §7.1.6), forwards a `revision-date` when the
+  include names one, and counts an unfetchable submodule as a failure.
+  Measured on that image: 433 submodules added, 0 failed. Pinned by
+  `tests/test_matrix.py::test_downloader_fetches_included_submodules_the_schema_list_omits`.
+  The nightly could go red on an unchanged commit only because every shard
+  pulled a moving tag (the one `digest` in `matrix.json` was never read); all
+  11 notconf images are now pulled by digest, `compose.yaml` names the same
+  references, and the refresh procedure is in `tests/notconf/PINNED.md`.
+- **`yang-downloader` fetched every undated module twice.** The schema list has
+  one entry per format (yang, yin); dated modules were collapsed by name,
+  undated ones were not, so each was requested and written twice and counted
+  twice in "N saved".
+- **Generated clients raised `PydanticDeprecatedSince211`.** The RESTCONF choice
+  validator and both transports' `replace()` completeness guard read
+  `model_fields` off the *instance*, deprecated in pydantic 2.11 and removed in
+  V3, so every published client would break on a pydantic V3 upgrade (and a
+  test run printed ~100 warnings). They read it off the class now, and the
+  suite fails on any `PydanticDeprecationWarning` (`filterwarnings` in
+  `pyproject.toml`), so a template cannot reintroduce one silently.
+- **Dependencies with published advisories.** `uv.lock` moved `cryptography`
+  48.0.0 → 51.0.1 (CVE-2026-69247, CVE-2026-69248, CVE-2026-69249,
+  GHSA-537c-gmf6-5ccf), `urllib3` 2.7.0 → 2.8.1 (CVE-2026-97687,
+  CVE-2026-97688, CVE-2026-97689), `certifi` 2026.5.20 → 2026.11.20
+  (CVE-2026-144304) and `lxml` 6.1.3 → 6.2.1 (upstream security fixes for
+  GHSA-59qx-3jjv-x996), plus every other lock entry to its latest release
+  (`ncclient` 0.7.2, `paramiko` 5.1.0, `pydantic` 2.14.4, …). `pip-audit`
+  over the lock now reports no known vulnerability. ncclient 0.7.2 adds an
+  `auth_handler` parameter to `SSHSession._auth`; the key-passphrase-as-password
+  fallback documented in the credential contract is unchanged, re-verified by
+  `test_ncclient_tries_the_key_passphrase_as_a_password_after_key_failure`.
+- **Gate tools bumped:** `ruff` 0.17.7, `pyrefly` 1.5.3, `ty` 1.4.0. ty 1.4.0
+  renamed `unresolved-import` and reports the stub-less `from lxml import etree`
+  as `missing-module-member`; the 34 suppressions were renamed accordingly.
 
 ## [2026.11.2] - 2026-11-02
 

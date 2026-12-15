@@ -160,6 +160,21 @@ def docker_available():
         return False
 
 
+def image_ref(image):
+    """Pull reference for a matrix image: ``registry/package:tag@digest``.
+
+    The digest is what is pulled; the tag stays for readability only. notconf
+    re-publishes its tags (``notconf-cisco-xr:762`` was rebuilt on
+    2026-11-24), so a tag pull changes what is tested with no commit: the
+    nightly went red on 2026-11-18 on an unchanged commit and ``uv.lock``.
+    A digest cannot be re-pointed. Every matrix
+    entry carries one (pinned by ``test_matrix.py``); refresh procedure in
+    ``tests/notconf/PINNED.md``.
+    """
+    registry = image.get("registry", "ghcr.io/notconf")
+    return f"{registry}/{image['package']}:{image['tag']}@{image['digest']}"
+
+
 @pytest.fixture(scope="session")
 def notconf_container_factory(docker_available):
     """Start one notconf container per image on ephemeral ports.
@@ -180,11 +195,7 @@ def notconf_container_factory(docker_available):
             return s.getsockname()[1]
 
     def start(image):
-        ref = (
-            f"{image['registry']}/{image['package']}:{image['tag']}"
-            if "registry" in image
-            else f"ghcr.io/notconf/{image['package']}:{image['tag']}"
-        )
+        ref = image_ref(image)
         iid = f"{image['package']}:{image['tag']}"
         if iid in started:
             return started[iid]

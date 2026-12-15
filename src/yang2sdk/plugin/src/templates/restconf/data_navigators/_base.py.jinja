@@ -161,7 +161,7 @@ def _require_complete_for_replace(data, allow_partial: bool, model_cls=None) -> 
     # at risk.
     unset = [
         name
-        for name, info in data.model_fields.items()
+        for name, info in type(data).model_fields.items()
         if name not in data.model_fields_set
         and (info.json_schema_extra or {}).get("is_config") is not False
     ]

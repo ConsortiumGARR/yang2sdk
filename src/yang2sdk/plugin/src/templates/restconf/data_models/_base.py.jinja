@@ -27,7 +27,8 @@ class YangBaseModel(BaseModel):
         active_cases = defaultdict(set)
         
         for field_name in provided_fields:
-            field_info = self.model_fields.get(field_name)
+            # Class attribute: instance access is deprecated since pydantic 2.11.
+            field_info = type(self).model_fields.get(field_name)
             if not field_info or not field_info.json_schema_extra:
                 continue
                 

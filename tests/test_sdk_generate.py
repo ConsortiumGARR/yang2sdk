@@ -478,7 +478,14 @@ def _readback_item(target, name: str):
     assertion still proves the value reached the device.
     """
     try:
-        item = _readback_item(target, name)
+        # The item-scoped read. 1607e42 replaced every
+        # `target(name).retrieve(...)` with a call to this helper, this line
+        # included, so the helper recursed to the interpreter limit, swallowed
+        # the RecursionError below and ran the fallback ~1000 frames deep. A
+        # GC finalizer firing in that window raised an unraisable
+        # RecursionError, which pytest turned into the intermittent
+        # `test_netconf_sdk_crud_roundtrip[notconf:latest]` nightly failure.
+        item = target(name).retrieve(content="all", depth=2)
     except Exception:  # noqa: BLE001 - fall back to a collection read
         item = None
     if item is not None:
