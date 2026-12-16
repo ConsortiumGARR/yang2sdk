@@ -1,0 +1,64 @@
+name: docs
+# Builds the Zensical site (zensical.toml, documentation/) and publishes it to
+# GitHub Pages: https://consortiumgarr.github.io/yang2sdk/
+#
+# Pull requests build in --strict mode only, so a broken page is caught before
+# merge. Pushes to main (and manual runs) also deploy. Zensical is pinned in
+# the `docs` dependency group and installed with --locked, so a new release
+# cannot change the site without a commit.
+#
+# One-time repository setting: Settings -> Pages -> Source = "GitHub Actions".
+#
+# Separate from ci-pr on purpose: the docs are not a merge gate, and ci-gate's
+# `needs` list stays the single required check.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "documentation/**"
+      - "zensical.toml"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/docs.yaml"
+  pull_request:
+    paths:
+      - "documentation/**"
+      - "zensical.toml"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/docs.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deployment at a time; a newer push supersedes a queued one.
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --locked --only-group docs
+      - run: uv run --no-sync zensical build --clean --strict
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v5
+        id: deployment

@@ -27,3 +27,6 @@ tests/fixtures/golden/*.json
 # model_gaps/). Never committed; every writer creates its own output dir
 # on demand, so `rm -rf temp/` is always recoverable (re-download/recompile).
 temp/
+# Zensical build output (zensical.toml site_dir)
+/site/
+.cache/
