@@ -7,6 +7,17 @@ documented — a date-versioned scheme carries no compatibility promise.
 
 ## [Unreleased]
 
+### Added
+
+- **Documentation site.** A Zensical site under `documentation/`, written from
+  the source code and verified against the notconf-ietf simulator and the
+  SR Linux 25.10.1 tree, covers the pipeline, the generated client API, the
+  NETCONF transaction helpers, the lab setups and a CLI reference. It is
+  published to GitHub Pages (https://consortiumgarr.github.io/yang2sdk/) by
+  `.github/workflows/docs.yaml`, and the package metadata now carries the URL
+  as `Documentation`. Zensical is pinned in a new `docs` dependency group, so
+  it is never installed with the package.
+
 ## [2026.12.15] - 2026-12-15
 
 ### Added

@@ -36,6 +36,7 @@ dependencies = [
 ]
 
 [project.urls]
+Documentation = "https://consortiumgarr.github.io/yang2sdk/"
 Repository = "https://github.com/ConsortiumGARR/yang2sdk"
 Changelog = "https://github.com/ConsortiumGARR/yang2sdk/blob/main/CHANGELOG.md"
 Issues = "https://github.com/ConsortiumGARR/yang2sdk/issues"
@@ -81,6 +82,13 @@ dev = [
     "pyrefly==1.5.3",
     "pytest>=8.0.0",
     "pyyaml>=6.0.0",
+]
+# Documentation site (zensical.toml, documentation/). Pinned exactly for the
+# same reason as the gates above: .github/workflows/docs.yaml builds with
+# `uv sync --locked --only-group docs`, so a Zensical release cannot change
+# the published site without a commit. Never part of the wheel.
+docs = [
+    "zensical==0.1.6",
 ]
 
 [tool.pytest.ini_options]
