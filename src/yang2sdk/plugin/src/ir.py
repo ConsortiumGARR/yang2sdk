@@ -1,5 +1,6 @@
 """INTERMEDIATE REPRESENTATION (IR) DATACLASSES AND BUILDER"""
 
+import ast
 import hashlib
 import keyword
 import re
@@ -99,6 +100,37 @@ def _generated_code_builtins() -> frozenset[str]:
 _GENERATED_CODE_BUILTINS = _generated_code_builtins()
 
 
+def _rewrite_shadowed(expr: str, shadowed: set[str], aliases: dict[str, str]) -> str:
+    """Replace every bare `Name` in ``expr`` that is in ``shadowed`` by its alias.
+
+    Uses the expression's AST so string literals (descriptions, patterns) and
+    keyword-argument names are never touched. ``aliases`` maps target name to
+    alias and is extended in place.
+    """
+    if not shadowed:
+        return expr
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError:  # pragma: no cover - the emitter validates its output
+        return expr
+    hits = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Name) and n.id in shadowed and n.lineno == n.end_lineno
+    ]
+    if not hits:
+        return expr
+    # AST column offsets are UTF-8 byte offsets; descriptions may be non-ASCII.
+    lines = expr.encode().split(b"\n")
+    for n in sorted(hits, key=lambda n: (n.lineno, n.col_offset), reverse=True):
+        alias = aliases.setdefault(n.id, f"_shadowed_{n.id}")
+        line = lines[n.lineno - 1]
+        lines[n.lineno - 1] = (
+            line[: n.col_offset] + alias.encode() + line[n.end_col_offset :]
+        )
+    return b"\n".join(lines).decode()
+
+
 @dataclass
 class IRField:
     name: str
@@ -130,6 +162,11 @@ class IRModel:
     #: `[ip=...][port=...]`, and RFC 7950 Sec 9.13 requires the predicates in
     #: key-statement order.
     key_order: tuple[str, ...] = ()
+    #: ``(alias, target)`` pairs the template binds at module level right before
+    #: this class, for names a field's annotation or default would otherwise
+    #: read *after* an earlier field (or the field itself) rebound them in the
+    #: class body. Filled by `IRBuilder._alias_shadowed_names`.
+    shadow_aliases: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass
@@ -210,6 +247,13 @@ class IRModule:
     #: Distinct from ``imports_nsmap``, which is keyed by the module's YANG
     #: *prefix* and drives pydantic-xml's own tag/attribute prefixes.
     module_namespaces: dict[str, str] = field(default_factory=dict)
+    #: Data path ``((namespace, name), ...)`` of every instance-identifier leaf
+    #: and leaf-list of the module's tree (augments of it included). The
+    #: NETCONF client rewrites those values to the RFC 7950 Sec 9.13.2 XML form
+    #: on the way out; the plan builder is model-free, so it needs them listed.
+    instance_identifier_nodes: set[tuple[tuple[str, str], ...]] = field(
+        default_factory=set
+    )
     models: list[IRModel] = field(default_factory=list)
     enums: list[IREnum] = field(default_factory=list)
     nav_nodes: list[IRNavNode] = field(default_factory=list)
@@ -372,9 +416,31 @@ class IRBuilder:
             counter += 1
             candidate_name = f"{base_name}_{counter}"
 
+    def _collect_instance_identifier_nodes(self, stmt, path: tuple = ()) -> None:
+        """Record the data path of every instance-identifier leaf under ``stmt``.
+
+        Walks pyang's expanded tree (``i_children``), where a ``uses`` is
+        already replaced by the grouping's nodes and an augment's nodes hang
+        under their target, so each path is the one the node has on the wire.
+        ``choice``/``case`` and rpc/action ``input``/``output`` have no element
+        there (RFC 7950 Sec 7.9, 7.14), so they add no step.
+        """
+        for child in getattr(stmt, "i_children", None) or []:
+            if child.keyword in ("choice", "case", "input", "output"):
+                self._collect_instance_identifier_nodes(child, path)
+                continue
+            child_path = (*path, (self._get_module_namespace(child), child.arg))
+            if child.keyword in ("leaf", "leaf-list"):
+                if self._get_leaf_type(child)[1].get("_instance_identifier"):
+                    self.ir.instance_identifier_nodes.add(child_path)
+                continue
+            self._collect_instance_identifier_nodes(child, child_path)
+
     def build(self) -> IRModule:
         self._resolve_names(self.module)
         self._collect_groupings(self.module)
+        if self.target_format == "netconf":
+            self._collect_instance_identifier_nodes(self.module)
 
         for grouping in self.groupings.values():
             if self._get_module_name(grouping) == self.module.arg:
@@ -493,7 +559,56 @@ class IRBuilder:
         for uri, prefix in self._synth_prefixes.items():
             self.ir.imports_nsmap.setdefault(prefix, uri)
 
+        self._alias_shadowed_names()
+
         return self.ir
+
+    def _alias_shadowed_names(self) -> None:
+        """Stop a field name from shadowing a name a later annotation reads.
+
+        Field names keep the YANG node's spelling, and class names are its
+        PascalCase form, so a node already spelled in PascalCase yields a field
+        whose name *is* its type's class name. The generated models emit no
+        `from __future__ import annotations`, and in an annotated class-body
+        assignment Python evaluates the value, binds the target, and only then
+        evaluates the annotation. So
+
+            class KeysData(...):
+                Keys: Keys | None = element(...)
+
+        reads the annotation's `Keys` *after* it was rebound to the field's
+        `FieldInfo`, and the module fails at import with
+        `TypeError: unsupported operand type(s) for |: 'FieldInfo' and
+        'NoneType'` (measured on Infinera FlexILS 22.3.2: `keys.py` and
+        `snc.py`'s `Ts`, `Srlg`, `Ix`). The same holds for any *earlier* field
+        name a later annotation or default reads -- e.g. a leaf named `element`
+        breaks every following `element(...)` call on NETCONF.
+
+        Renaming the field would change the public attribute (and is
+        already reserved for real conflicts, see `_to_field_name`), so the
+        reference is rewritten instead: each shadowed name gets a module-level
+        alias (`_shadowed_<name> = <name>`), emitted by the templates right
+        before the class. Every name an annotation or default reads is a
+        module-level class, enum or import that must already be defined at that
+        point (annotations are evaluated eagerly), so the alias is always
+        bindable there. `_shadowed_` cannot collide with a generated model,
+        enum or field name: `_to_class_name` never yields a leading underscore
+        and pydantic forbids underscore-prefixed fields.
+        """
+        for model in self.ir.models:
+            bound: set[str] = set()
+            aliases: dict[str, str] = {}
+            for f in model.fields:
+                # The default is evaluated before the target is bound; the
+                # annotation after. Hence the field's own name only counts for
+                # the annotation.
+                if f.assignment:
+                    f.assignment = _rewrite_shadowed(f.assignment, bound, aliases)
+                f.type_str = _rewrite_shadowed(f.type_str, bound | {f.name}, aliases)
+                bound.add(f.name)
+            model.shadow_aliases = tuple(
+                (alias, target) for target, alias in aliases.items()
+            )
 
     def _build_actions(self, stmt) -> None:
         """Build Input/Output models for every nested YANG `action` statement."""
@@ -788,6 +903,7 @@ class IRBuilder:
         type_str = "Any"
         is_optional = False
         is_identityref = False
+        is_instance_identifier = False
 
         # pyang's `_keywords_with_no_explicit_config` is ['action','rpc',
         # 'notification']: for nodes inside an rpc/action input or output,
@@ -847,6 +963,9 @@ class IRBuilder:
         elif stmt.keyword == "leaf":
             type_str, constraints = self._get_leaf_type(stmt)
             is_identityref = constraints.pop("_identityref", False)
+            is_instance_identifier = constraints.pop("_instance_identifier", False)
+            if is_instance_identifier and self.target_format == "netconf":
+                type_str = f"Annotated[{type_str}, AfterValidator(canonical_instance_identifier)]"
             if "_patterns" in constraints:
                 validators = self._pattern_validators(
                     constraints.pop("_patterns"), stmt
@@ -863,6 +982,9 @@ class IRBuilder:
         elif stmt.keyword == "leaf-list":
             item_type, constraints = self._get_leaf_type(stmt)
             is_identityref = constraints.pop("_identityref", False)
+            is_instance_identifier = constraints.pop("_instance_identifier", False)
+            if is_instance_identifier and self.target_format == "netconf":
+                item_type = f"Annotated[{item_type}, AfterValidator(canonical_instance_identifier)]"
             inner = [
                 f"{k}={constraints.pop(k)}"
                 for k in ["ge", "le", "gt", "lt", "min_length", "max_length"]
@@ -924,6 +1046,8 @@ class IRBuilder:
             extra_dict["ns"] = self._get_module_namespace(stmt)
             if is_identityref:
                 extra_dict["is_identityref"] = True
+            if is_instance_identifier:
+                extra_dict["is_instance_identifier"] = True
             field_params.append(f'ns="{self._ns_alias(extra_dict["ns"])}"')
             field_params.append(f"json_schema_extra={extra_dict!r}")
             assign = f"element({', '.join(field_params)})"
@@ -1138,8 +1262,15 @@ class IRBuilder:
             # (RFC 7950 Sec 9.11); each template supplies the right alias for
             # `Empty`. Mapping it to `bool` put `true`/`false` on the wire.
             return "Empty", {}
-        elif yt in ["binary", "bits", "instance-identifier"]:
+        elif yt in ["binary", "bits"]:
             return "str", {}
+        elif yt == "instance-identifier":
+            # Held in the RFC 7951 Sec 6.11 form whatever the transport. The
+            # marker drives the NETCONF conversions to and from the RFC 7950
+            # Sec 9.13.2 XML form (session_manager.qualify_instance_identifiers
+            # on write, normalize_identityrefs on read) and is propagated through
+            # typedefs and leafrefs like `_identityref`.
+            return "str", {"_instance_identifier": True}
         elif yt == "identityref":
             # RFC 7951 Sec 6.8 string form, e.g. "srl_nokia-aaa-types:local", or
             # bare when the identity is defined in the leaf's own module. Both

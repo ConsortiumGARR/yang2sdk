@@ -2,8 +2,10 @@
 import copy
 import logging
 import os
+import re
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Self
@@ -136,6 +138,174 @@ def parse_instance_path_segment(
         predicates.append((key, value))
         rest = rest[index + 1:].lstrip()
     return prefix, name, predicates
+
+
+# --- instance-identifier VALUES: one form in the models, the XML one on the wire
+#
+# An instance-identifier leaf has two encodings. RFC 7951 Sec 6.11 (JSON)
+# qualifies the leftmost node and every node whose module differs from its
+# parent's, never a predicate key: '/ne:ne/shelf[shelf-id='1']'. RFC 7950
+# Sec 9.13.2 (XML) requires EVERY node name, keys included, to be qualified
+# with a prefix declared in scope: '/ne:ne/ne:shelf[ne:shelf-id='1']'. A
+# device answers the JSON form in an XML leaf with `bad-element` (measured on
+# a Groove G30 `services/CRS` `src-tp`). The models hold the JSON form, as
+# for identityrefs (one value whatever the transport); the client converts it
+# on the way out and the models convert the device's XML form on the way in.
+
+#: Data path ``((namespace, name), ...)`` of every instance-identifier leaf and
+#: leaf-list, from the root of the data tree or of the rpc. ``choice``/``case``
+#: and ``input``/``output`` have no element on the wire, so they are not in it.
+INSTANCE_IDENTIFIER_NODES: frozenset[tuple[tuple[str, str], ...]] = {{ instance_identifier_nodes_literal }}
+_INSTANCE_IDENTIFIER_TAGS = frozenset(path[-1] for path in INSTANCE_IDENTIFIER_NODES)
+
+#: Protocol wrappers around data and operations (RFC 6241 Sec 7, RFC 8526
+#: Sec 3.1, the RFC 7950 Sec 7.15.2 `<action>` element): not part of a data path.
+_PROTOCOL_NAMESPACES = frozenset(
+    {
+        "urn:ietf:params:xml:ns:netconf:base:1.0",
+        "urn:ietf:params:xml:ns:yang:ietf-netconf-nmda",
+        "urn:ietf:params:xml:ns:yang:1",
+    }
+)
+
+
+def _parse_instance_identifier(value: str) -> list[tuple[str | None, str, list[tuple[str, str]]]] | None:
+    """The segments of an absolute instance-identifier, or None if it is not one."""
+    if not value.startswith("/"):
+        return None
+    try:
+        return [parse_instance_path_segment(raw) for raw in split_instance_path(value)] or None
+    except ValueError:
+        return None
+
+
+def _quoted(value: str) -> str:
+    # RFC 7950 Sec 14: a quoted string has no escapes, so pick the other quote.
+    return f'"{value}"' if "'" in value else f"'{value}'"
+
+
+def instance_identifier_to_xml(value: str) -> str:
+    """Return the RFC 7950 Sec 9.13.2 XML form of an instance-identifier value.
+
+    Every node and predicate key is qualified with its module name, which
+    ``bind_module_prefixes`` then declares as the prefix. An unqualified name
+    belongs to the module of the node before it (RFC 7951 Sec 6.11); a key
+    belongs to its list's module (RFC 7950 Sec 7.8.2). Idempotent; anything that
+    is not an absolute instance-identifier with a qualified leftmost node
+    (including positional predicates) is returned unchanged.
+    """
+    segments = _parse_instance_identifier(value)
+    if segments is None:
+        return value
+    rendered: list[str] = []
+    module: str | None = None
+    for prefix, name, predicates in segments:
+        module = prefix or module
+        if module is None:
+            return value
+        keys = "".join(
+            f"[{key if key == '.' or ':' in key else f'{module}:{key}'}={_quoted(text)}]"
+            for key, text in predicates
+        )
+        rendered.append(f"{module}:{name}{keys}")
+    return "/" + "/".join(rendered)
+
+
+def instance_identifier_to_json(value: str, prefix_modules: Mapping[str, str] | None = None) -> str:
+    """Return the canonical RFC 7951 Sec 6.11 form of an instance-identifier value.
+
+    ``prefix_modules`` maps the value's XML prefixes to module names (from the
+    namespaces in scope of the element that held it); ``None`` means the
+    prefixes already are module names. A prefix outside the map, or anything
+    that is not an absolute instance-identifier, leaves the value unchanged.
+    """
+    segments = _parse_instance_identifier(value)
+    if segments is None:
+        return value
+
+    def module_of(prefix: str) -> str | None:
+        return prefix if prefix_modules is None else prefix_modules.get(prefix)
+
+    rendered: list[str] = []
+    previous: str | None = None
+    for prefix, name, predicates in segments:
+        module = previous if prefix is None else module_of(prefix)
+        if module is None:
+            return value
+        keys: list[str] = []
+        for key, text in predicates:
+            if ":" in key:
+                key_prefix, key_name = key.split(":", 1)
+                key_module = module_of(key_prefix)
+                if key_module is None:
+                    return value
+                key = key_name if key_module == module else f"{key_module}:{key_name}"
+            keys.append(f"[{key}={_quoted(text)}]")
+        rendered.append((name if module == previous else f"{module}:{name}") + "".join(keys))
+        previous = module
+    return "/" + "/".join(rendered)
+
+
+def canonical_instance_identifier(value: Any) -> Any:
+    """Model validator: hold an instance-identifier in its RFC 7951 form.
+
+    A value written in the XML form with module-name prefixes (what a caller
+    copying a device's value usually has) compares equal to the one read back.
+    """
+    return instance_identifier_to_json(value) if isinstance(value, str) else value
+
+
+def _data_path(element: etree._Element) -> tuple[tuple[str, str], ...]:
+    path: list[tuple[str, str]] = []
+    node: etree._Element | None = element
+    while node is not None:
+        if isinstance(node.tag, str):
+            qname = etree.QName(node)
+            if qname.namespace not in _PROTOCOL_NAMESPACES:
+                path.append((qname.namespace or "", qname.localname))
+        node = node.getparent()
+    return tuple(reversed(path))
+
+
+def qualify_instance_identifiers(element: etree._Element) -> etree._Element:
+    """Rewrite every instance-identifier value under ``element`` to its XML form."""
+    if not INSTANCE_IDENTIFIER_NODES:
+        return element
+    for el in element.iter():
+        if not isinstance(el.tag, str) or not el.text or len(el):
+            continue
+        qname = etree.QName(el)
+        if (qname.namespace or "", qname.localname) not in _INSTANCE_IDENTIFIER_TAGS:
+            continue
+        if _data_path(el) in INSTANCE_IDENTIFIER_NODES:
+            el.text = instance_identifier_to_xml(el.text.strip())
+    return element
+
+
+def key_text_matches(element: etree._Element | None, value: Any) -> bool:
+    """Whether a list key leaf read from the device holds the key ``value``.
+
+    The comparison is lexical, except for an instance-identifier key: the device
+    writes it in the XML form with its own prefixes while the navigator holds the
+    RFC 7951 form, so both are compared in the latter.
+    """
+    if element is None or element.text is None:
+        return False
+    expected = str(value)
+    if element.text == expected:
+        return True
+    qname = etree.QName(element)
+    if (qname.namespace or "", qname.localname) not in _INSTANCE_IDENTIFIER_TAGS:
+        return False
+    if _data_path(element) not in INSTANCE_IDENTIFIER_NODES:
+        return False
+    namespace_modules = {ns: name for name, ns in MODULE_NAMESPACES.items()}
+    prefix_modules = {
+        prefix: namespace_modules[uri]
+        for prefix, uri in (element.nsmap or {}).items()
+        if prefix and uri in namespace_modules
+    }
+    return instance_identifier_to_json(element.text.strip(), prefix_modules) == instance_identifier_to_json(expected)
 
 
 def parse_instance_path(
@@ -424,12 +594,6 @@ def build_config(
     return root
 
 
-def _c14n(element: etree._Element | None) -> bytes:
-    if element is None:
-        return b""
-    return etree.tostring(element, method="c14n")
-
-
 # SSH public-key authentication. `DEVICE_SSH_KEY` points at the private key
 # (or at its OpenSSH certificate, which paramiko resolves to the adjacent
 # private key -- see _resolve_key_files); `DEVICE_SSH_KEY_PASSPHRASE` unlocks
@@ -613,10 +777,9 @@ def _redact(obj: Any, _depth: int = 0) -> Any:
 
 
 # Cap for a single logged RPC request/reply. Raw protocol XML is what makes a
-# DEBUG log worth reading, but an unbounded full-datastore dump can flood the
+# wire log worth reading, but an unbounded full-datastore dump can flood the
 # log pipeline, so over-long bodies are cut with a marker (same style as
-# _redact's own truncation). INFO lines never carry bodies -- only this DEBUG
-# path does.
+# _redact's own truncation).
 _MAX_RPC_LOG_CHARS = 65536
 
 
@@ -651,7 +814,7 @@ def _redact_xml(element: etree._Element) -> str:
 
 
 def _request_wire(func: Any, args: tuple, kwargs: dict) -> str:
-    """Best-effort request text for the DEBUG line. Never raises.
+    """Best-effort request text for the INFO request line. Never raises.
 
     `dispatch(rpc)` calls carry the rpc element in `args[0]`. Every other
     operation's envelope is built inside ncclient, so those log the operation
@@ -672,7 +835,7 @@ def _request_wire(func: Any, args: tuple, kwargs: dict) -> str:
 
 
 def _reply_wire(reply: Any) -> tuple[str, int]:
-    """(redacted reply text, raw wire size in bytes) for the DEBUG line."""
+    """(redacted reply text, raw wire size in bytes) for the INFO reply line."""
     try:
         root = _reply_root(reply)
         if root is None:
@@ -683,19 +846,32 @@ def _reply_wire(reply: Any) -> tuple[str, int]:
         return "...[unserializable reply, not logged]", 0
 
 
-def bind_module_prefixes(element: etree._Element, module_namespaces: dict[str, str]) -> etree._Element:
-    """Declare xmlns for module-name prefixes used in identityref/instance-identifier values.
+#: A prefix opening a QName in an identityref / instance-identifier value: at the
+#: start of the value, after a '/' step separator or after a '[' predicate.
+_VALUE_PREFIX = re.compile(r"(?:^\s*|[/\[]\s*)([A-Za-z_][\w.-]*):")
 
-    RFC 7951 Sec 6.8/6.11 encode those values as 'module-name:identity-name'.
-    XML requires the prefix to be bound (RFC 7950 Sec 9.10.3). Module names
-    are valid XML NCNames, so the module name itself is used as the prefix.
+
+def bind_module_prefixes(element: etree._Element, module_namespaces: dict[str, str]) -> etree._Element:
+    """Write identityref/instance-identifier values in their XML form, prefixes declared.
+
+    RFC 7951 Sec 6.8/6.11 encode those values with module names
+    ('module-name:identity-name'). XML requires the prefix to be bound
+    (RFC 7950 Sec 9.10.3), and an instance-identifier to qualify every node
+    (Sec 9.13.2, see ``qualify_instance_identifiers``). Module names are valid
+    XML NCNames, so the module name itself is used as the prefix. Every
+    outgoing edit, rpc and subtree filter goes through here.
     """
+    qualify_instance_identifiers(element)
     used: dict[str, str] = {}
     for el in element.iter():
         if el.text and ":" in el.text:
-            prefix = el.text.split(":", 1)[0]
-            if prefix in module_namespaces and prefix not in (el.nsmap or {}):
-                used[prefix] = module_namespaces[prefix]
+            # An identityref is one QName; an instance-identifier carries one per
+            # step/predicate ('/ne:ne/ne:shelf[ne:id=...]', RFC 7950 Sec 9.13.2).
+            # Splitting at the first ':' read '/ne:ne/...' as prefix '/ne', so
+            # instance-identifiers were sent with their prefix unbound.
+            for prefix in _VALUE_PREFIX.findall(el.text):
+                if prefix in module_namespaces and prefix not in (el.nsmap or {}):
+                    used[prefix] = module_namespaces[prefix]
     if used:
         # keep_ns_prefixes: the prefixes only appear in text, which the
         # cleanup pass would otherwise drop as "unused" declarations.
@@ -886,6 +1062,12 @@ class NetconfClient:
                 "password or key_filename, or set DEVICE_USER and DEVICE_PASS / "
                 "DEVICE_SSH_KEY in the environment."
             )
+        # Datastores this session holds a <lock> on. RFC 6241 Sec 7.5 requires
+        # the server to refuse a lock that is already held -- by ANY session,
+        # including the requester -- so locking must be tracked here or a
+        # nested plan()/reconcile() inside `with NetconfClient(...)` would be
+        # denied by its own session's lock.
+        self._held_locks: set[str] = set()
         self.auto_commit = auto_commit
         self.log_bodies = log_bodies
         if kwargs:
@@ -895,13 +1077,13 @@ class NetconfClient:
             log.warning("NETCONF hostkey_verify=False (verify=False) is an explicit lab-only opt-out; never use in production.")
         if log_bodies:
             # Deprecated no-op alias: redacted request/response XML is logged
-            # whenever the logger is at DEBUG, with or without this flag.
+            # whenever the logger is at INFO, with or without this flag.
             # Kept (and warned once here) so older call sites keep
             # constructing; new code should set the log level instead.
             import warnings
 
             warnings.warn(
-                "log_bodies is deprecated; set the logger to DEBUG instead",
+                "log_bodies is deprecated; set the logger to INFO instead",
                 DeprecationWarning,
                 stacklevel=2,
             )
@@ -1012,6 +1194,10 @@ class NetconfClient:
         run. `manager.connect()` opens an SSH transport and a NETCONF session
         that the device counts against its session limits; nothing released
         them before this existed except garbage collection.
+
+        The lock taken here is reused by `plan()` and `reconcile()` inside the
+        block: they neither re-lock (which the server would deny) nor release
+        it early. It is released once, on exit.
         """
         try:
             self.lock()
@@ -1046,6 +1232,8 @@ class NetconfClient:
             log.debug("close_session() raised during teardown", exc_info=True)
         finally:
             self._manager = None
+            # Locks die with the session (RFC 6241 Sec 7.5).
+            self._held_locks = set()
 
     def __del__(self) -> None:  # pragma: no cover - GC path
         try:
@@ -1063,34 +1251,72 @@ class NetconfClient:
         return self._manager
 
     def lock(self, target: str | None = None) -> bool:
+        """Lock ``target``; a no-op returning True if this session holds it.
+
+        Re-entrant on purpose: RFC 6241 Sec 7.5 makes the server deny a lock
+        already held by the requesting session itself (`lock-denied`).
+        """
         target = target or self.default_target
+        if target in self._held_locks:
+            log.debug(f"Lock on {target} datastore already held by this session.")
+            return True
         log.debug(f"Acquiring lock on {target} datastore.")
-        return self._handle_rpc(self._mc.lock, target=target).ok
+        ok = self._handle_rpc(self._mc.lock, target=target).ok
+        if ok:
+            self._held_locks.add(target)
+        return ok
 
     def unlock(self, target: str | None = None) -> bool:
+        """Release ``target``; a no-op returning True if this session does not hold it."""
         target = target or self.default_target
+        if target not in self._held_locks:
+            log.debug(f"No lock held on {target} datastore; nothing to release.")
+            return True
         log.debug(f"Releasing lock on {target} datastore.")
-        return self._handle_rpc(self._mc.unlock, target=target).ok
+        try:
+            return self._handle_rpc(self._mc.unlock, target=target).ok
+        finally:
+            self._held_locks.discard(target)
+
+    @contextmanager
+    def _scoped_lock(self, target: str, purpose: str) -> Iterator[bool]:
+        """Hold ``target`` locked for the block, releasing only what it took.
+
+        If the session already holds the lock (e.g. `__enter__` took it), the
+        block runs under that lock and leaves it in place for its owner.
+        Yields True when the lock was taken here, False when it was already
+        held by this session.
+        """
+        if target in self._held_locks:
+            yield False
+            return
+        if not self.lock(target):
+            raise RuntimeError(f"Could not lock {target}; refusing to {purpose}.")
+        try:
+            yield True
+        finally:
+            try:
+                self.unlock(target)
+            except Exception:  # noqa: BLE001 - never mask the block's outcome
+                log.exception(f"Failed to release the {target} lock after {purpose}.")
 
     def _handle_rpc(self, func, *args, **kwargs) -> Any:
-        """Centralized dispatch: error handling plus INFO/DEBUG wire logging.
+        """Centralized dispatch: error handling plus INFO wire logging.
 
-        INFO logs one summary line per request and per response (operation,
-        datastore, outcome, size, duration) -- the production trail, with no
-        bodies ever. DEBUG adds the redacted raw request/reply XML, so every
-        request and every response is visible to an operator who opts in.
-        Serialization is skipped entirely unless DEBUG is enabled, so a
-        production session at the default level pays nothing for logs nobody
-        reads. Every helper on this path is total (never raises, never
-        mutates), so logging can neither alter what is sent nor mask a
-        device error with its own traceback.
+        INFO logs every request and every response with its redacted XML body
+        (secret leaves masked, bodies capped at `_MAX_RPC_LOG_CHARS`), plus the
+        reply's duration and wire size. DEBUG adds nothing here: the raw
+        transport buffers come from ncclient's own loggers at that level.
+        Serialization is skipped entirely unless INFO is enabled, so a session
+        logging at WARNING pays nothing for logs nobody reads. Every helper on
+        this path is total (never raises, never mutates), so logging can
+        neither alter what is sent nor mask a device error with its own
+        traceback.
         """
         name = getattr(func, "__name__", "rpc")
-        where = kwargs.get("source", kwargs.get("target", ""))
-        log.info("NETCONF request: %s%s", name, f" {where}" if where else "")
-        debug = log.isEnabledFor(logging.DEBUG)
-        if debug:
-            log.debug("NETCONF request %s: %s", name, _request_wire(func, args, kwargs))
+        wire = log.isEnabledFor(logging.INFO)
+        if wire:
+            log.info("NETCONF request %s: %s", name, _request_wire(func, args, kwargs))
         start = time.perf_counter()
         try:
             reply = func(*args, **kwargs)
@@ -1130,10 +1356,9 @@ class NetconfClient:
             log.error("NETCONF transport error: %s", e)
             raise
         elapsed = time.perf_counter() - start
-        if debug:
+        if wire:
             text, size = _reply_wire(reply)
-            log.debug("NETCONF reply %s (%.2fs, %d bytes): %s", name, elapsed, size, text)
-        log.info("NETCONF response: %s ok (%.2fs)", name, elapsed)
+            log.info("NETCONF reply %s (%.2fs, %d bytes): %s", name, elapsed, size, text)
         return reply
 
     def retrieve(self, source: str | None = None, filter_xml: str | etree._Element | list[etree._Element] | None = None, content: str = "all", with_defaults: str | None = None, depth: int | str = "unbounded") -> etree._Element | None:
@@ -1150,6 +1375,12 @@ class NetconfClient:
 
         if isinstance(filter_xml, str):
             filter_xml = etree.fromstring(filter_xml)
+        # A content-match node holding an identityref or instance-identifier key
+        # (e.g. a cross-connect keyed by its two end points) is compared by value:
+        # it needs the same wire form and declared prefixes as an edit.
+        for selection in filter_xml if isinstance(filter_xml, (list, tuple)) else [filter_xml]:
+            if selection is not None:
+                bind_module_prefixes(selection, self.module_namespaces)
 
         if requested_depth is not None and not self.has_nmda and filter_xml is None:
             # RFC 6241 has no depth parameter. A finite-depth legacy read
@@ -1335,7 +1566,8 @@ class NetconfClient:
         want to read it. Tier order: ``test-only`` when :validate:1.1 is
         advertised (no write), else candidate staging + ``<validate>`` +
         discard, else message only. A plan never applies to running and never
-        commits.
+        commits. The discard empties the whole candidate: edits this session
+        staged earlier under its own lock are dropped with the plan.
         """
         config = build_config(diff, self.module_namespaces)
         xml = etree.tostring(config, pretty_print=True, encoding="unicode")
@@ -1375,41 +1607,46 @@ class NetconfClient:
                 "Device has no :candidate datastore, so a plan cannot be staged "
                 "for validation."
             )
-        if not self.lock("candidate"):
-            raise RuntimeError(
-                "Could not lock candidate; refusing to stage a plan."
-            )
-        staged = False
-        try:
-            if not self._candidate_is_clean():
-                raise RuntimeError(
-                    "candidate already holds uncommitted changes; refusing to "
-                    "stage a plan (discard-changes would destroy them)."
-                )
-            staged = True
-            ok = self.edit(config, target="candidate", commit=False)
-            validated = "edit"
-            if ok and self.has_validate:
-                ok = self.validate(source="candidate")
-                validated = "datastore"
-            return PlanResult(xml=xml, ok=ok, validated=validated)
-        finally:
-            if staged:
-                try:
-                    self.discard_changes()
-                except Exception:
-                    log.exception(
-                        "Failed to discard the staged plan; candidate may still hold it."
-                    )
+        with self._scoped_lock("candidate", "stage a plan") as fresh_lock:
+            staged = False
             try:
-                self.unlock("candidate")
-            except Exception:
-                log.exception("Failed to release the candidate lock after plan().")
+                self._start_clean_candidate(fresh_lock)
+                staged = True
+                ok = self.edit(config, target="candidate", commit=False)
+                validated = "edit"
+                if ok and self.has_validate:
+                    ok = self.validate(source="candidate")
+                    validated = "datastore"
+                return PlanResult(xml=xml, ok=ok, validated=validated)
+            finally:
+                if staged:
+                    try:
+                        self.discard_changes()
+                    except Exception:
+                        log.exception(
+                            "Failed to discard the staged plan; candidate may still hold it."
+                        )
 
-    def _candidate_is_clean(self) -> bool:
-        candidate = self.retrieve(source="candidate", content="config")
-        running = self.retrieve(source="running", content="config")
-        return _c14n(candidate) == _c14n(running)
+    def _start_clean_candidate(self, fresh_lock: bool) -> None:
+        """Start from a clean candidate without reading any datastore.
+
+        A lock just taken already proves the candidate clean: RFC 6241
+        Sec 7.5 makes the server deny a lock on a candidate that holds
+        uncommitted changes, and Sec 8.3.5.2 makes it discard them when the
+        locking session ends. One ``<discard-changes>`` is still sent for
+        servers that grant the lock anyway: free on a clean candidate, and
+        whatever it drops was staged by a session that no longer holds the
+        lock.
+
+        Under a lock this session held before (``with client:``, ``lock()``)
+        nothing is sent: whatever the candidate holds was staged by this
+        session and is the caller's. ``reconcile()`` commits it along with
+        the diff; ``plan()`` discards it with the staged plan.
+        """
+        if fresh_lock and not self.discard_changes():
+            raise RuntimeError(
+                "could not discard the candidate's pending changes; refusing to stage on it."
+            )
 
     def reconcile(self, diff, *, target: str | None = None, commit: bool = True) -> bool:
         """Apply the surgical edit and (by default) commit it.
@@ -1417,46 +1654,37 @@ class NetconfClient:
         ``commit=True`` is the default even when ``auto_commit`` is False:
         ``plan()`` is expected to run first. ``auto_commit`` never applies
         here, so the edit cannot be committed before validation.
+
+        The commit applies the whole candidate: edits this session staged
+        earlier under its own lock are committed with the diff.
         """
         config = build_config(diff, self.module_namespaces)
         target = target or self.default_target
 
         if target == "candidate" and self.has_candidate:
-            if not self.lock("candidate"):
-                raise RuntimeError(
-                    "Could not lock candidate; refusing to reconcile."
-                )
-            staged = False
-            try:
-                if not self._candidate_is_clean():
-                    raise RuntimeError(
-                        "candidate already holds uncommitted changes; refusing "
-                        "to reconcile (commit would include them)."
-                    )
-                staged = True
-                ok = self.edit(config, target="candidate", commit=False)
-                if ok and self.has_validate:
-                    ok = self.validate(source="candidate")
-                if ok and commit:
-                    ok = self.commit()
-                if not ok:
-                    self.discard_changes()
-                    staged = False
-                return ok
-            except Exception:
-                if staged:
-                    try:
-                        self.discard_changes()
-                    except Exception:
-                        log.exception(
-                            "Failed to discard the failed reconcile; candidate may still hold it."
-                        )
-                raise
-            finally:
+            with self._scoped_lock("candidate", "reconcile") as fresh_lock:
+                staged = False
                 try:
-                    self.unlock("candidate")
+                    self._start_clean_candidate(fresh_lock)
+                    staged = True
+                    ok = self.edit(config, target="candidate", commit=False)
+                    if ok and self.has_validate:
+                        ok = self.validate(source="candidate")
+                    if ok and commit:
+                        ok = self.commit()
+                    if not ok:
+                        self.discard_changes()
+                        staged = False
+                    return ok
                 except Exception:
-                    log.exception("Failed to release the candidate lock after reconcile().")
+                    if staged:
+                        try:
+                            self.discard_changes()
+                        except Exception:
+                            log.exception(
+                                "Failed to discard the failed reconcile; candidate may still hold it."
+                            )
+                    raise
 
         return self.edit(config, target=target, commit=False)
 

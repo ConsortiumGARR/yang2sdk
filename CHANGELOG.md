@@ -5,6 +5,136 @@ All notable changes to `yang2sdk` are documented here. Format follows
 on the release date (`YYYY.M.D`), and breaking changes are allowed and
 documented — a date-versioned scheme carries no compatibility promise.
 
+## [Unreleased]
+
+## [2026.12.15] - 2026-12-15
+
+### Added
+
+- **`yang-downloader` asks for what `.env` does not provide.** At a terminal it
+  prompts for the device IP, name, release, NETCONF port (default 830, RFC 6242
+  §3), username and password (`getpass`, never echoed); `.env` values are not
+  asked again. Without a terminal a missing IP/name/user is still an exit-2
+  error, so CI never blocks on a read. `NETCONF_PORT` is no longer required (it
+  defaults to 830) and is rejected if it is not an integer.
+- **`yang2sdk --release`.** The package used to be `<device>_0_0_0` unless you
+  knew to pass `--device-version` (kept as an alias). The downloader now writes
+  `<yang-dir>/device.json` with the device name and release, and the compiler
+  uses it when the device matches (precedence: `--release` > `device.json` >
+  `$DEVICE_VERSION` scoped to `$DEVICE_NAME`). With none of those at a terminal,
+  `yang2sdk` asks for the device name and release; an empty answer means
+  `0.0.0`. Pinned by `tests/test_cli_prompts.py`.
+
+### Changed
+
+- **NETCONF replies are logged at INFO.** The generated client's INFO lines now
+  carry the redacted request and reply XML (`NETCONF request <op>: <xml>`,
+  `NETCONF reply <op> (<T>s, <N> bytes): <xml>`, 64 KB cap) instead of a
+  bodiless summary pair, so an operator at the default level sees what the
+  device answered. DEBUG is left to ncclient's own transport-buffer logs.
+
+- **NETCONF `plan()` / `reconcile()` no longer read the whole node to check
+  the candidate.** Each call fetched candidate and running in full and
+  compared them. When the call takes the candidate lock itself, the lock is the
+  proof (RFC 6241 §7.5: a candidate holding uncommitted changes cannot be
+  locked), so nothing is read; one `<discard-changes>` is sent after the lock
+  for servers that grant it anyway — pending changes left by another session
+  are then dropped instead of refused. Under a lock the session already held
+  (`with client:`, `lock()`) nothing is checked or discarded: edits the
+  session staged earlier are its own, so `reconcile()` commits them with the
+  diff and `plan()` discards them with the staged plan (both used to refuse).
+
+### Fixed
+
+- **NETCONF `instance-identifier` leaves are now held in one form and sent in
+  the XML one.** They were plain strings: written as given and read back with
+  the device's prefixes. The JSON form (RFC 7951 §6.11:
+  `/ne:ne/shelf[shelf-id='1']`, only the leftmost node qualified) went into the
+  XML payload unchanged, where RFC 7950 §9.13.2 requires every node and key
+  qualified (`/ne:ne/ne:shelf[ne:shelf-id='1']`) with declared prefixes; a
+  Groove G30 refused a `services/CRS` `<src-tp>` with `bad-element`. As for
+  identityrefs, the models now hold the RFC 7951 form whatever the transport:
+  - **on read**, the XML form is rewritten using the reply's own prefixes, so a
+    server choosing prefixes other than the module names round-trips;
+  - **on assignment**, an XML-form value with module-name prefixes is
+    canonicalized (`canonical_instance_identifier`), so a value copied from a
+    device compares equal to the one read back;
+  - **on write**, every edit (including the model-free `build_config` plan,
+    where the values are often list keys), rpc input and subtree filter is
+    rewritten to the XML form. The plan builder cannot tell such a value from a
+    string, so the compile-time `INSTANCE_IDENTIFIER_NODES` lists the wire path
+    of every instance-identifier leaf (typedefs, `uses`, `choice`, augments and
+    rpc input/output resolved). Subtree filters now also get their prefixes
+    bound, which identityref keys needed too;
+  - `bind_module_prefixes` split each value at its first `:`, so
+    `/ne:ne/...` yielded the prefix `/ne`: every QName of the value is now bound;
+  - **list entries keyed by an instance-identifier** are found in the reply
+    again (`key_text_matches`): the navigator's RFC 7951 key was compared
+    lexically with the device's XML text, so a just-created cross-connect read
+    back as `None` (`test_instance_identifier_keyed_entry_is_found_in_the_reply`).
+
+  Behaviour change: a NETCONF read of an instance-identifier returns the
+  RFC 7951 form instead of the device's text. A value that is not an absolute
+  instance-identifier with a qualified leftmost node (positional predicates,
+  an unknown prefix) is left unchanged. Pinned by
+  `tests/test_matrix.py::test_instance_identifier_nodes_are_listed_by_their_wire_path`,
+  `::test_instance_identifier_value_conversions`,
+  `::test_instance_identifier_reads_and_assignments_hold_the_rfc7951_form`,
+  `::test_instance_identifier_edit_rpc_and_filter_send_the_xml_form` (bytes
+  after ncclient wraps the operation) and
+  `::test_instance_identifier_prefixes_bind_and_survive_the_rpc_wrapper`.
+- **NETCONF `plan()`/`reconcile()` failed with `lock-denied` inside
+  `with NetconfClient(...)`.** `__enter__` locks the candidate and both methods
+  locked it again; RFC 6241 §7.5 makes the server refuse a lock already held by
+  any session, the requester included, so the client was denied by its own
+  lock. `lock()` is now re-entrant per session (a held datastore is not
+  re-locked), `unlock()` of a datastore the session does not hold is a no-op,
+  and `plan()`/`reconcile()` release only a lock they acquired themselves.
+  Pinned by `tests/test_netconf_locking.py`.
+- The root picker looked for modules in `temp/yang_modules/` instead of
+  `temp/yang_modules/$DEVICE_NAME` when `--device` was omitted, although the
+  compiler itself already defaulted `--device` to `$DEVICE_NAME`.
+- **`yang-downloader` saved modules without the submodules they `include`.**
+  It fetched only the names listed in `netconf-state/schemas`, and a server
+  need not list submodules there: `ghcr.io/notconf/notconf-cisco-xr:762`
+  lists 0 of its 433, while `<get-schema>` (RFC 6022 §3.1) serves every one.
+  Each module with an `include` was therefore saved uncompilable (pyang
+  `MODULE_NOT_FOUND`), which is what turned the four nightly cisco-xr shards
+  red from 2026-11-18. The downloader now follows the `include` closure
+  (nested includes too, RFC 7950 §7.1.6), forwards a `revision-date` when the
+  include names one, and counts an unfetchable submodule as a failure.
+  Measured on that image: 433 submodules added, 0 failed. Pinned by
+  `tests/test_matrix.py::test_downloader_fetches_included_submodules_the_schema_list_omits`.
+  The nightly could go red on an unchanged commit only because every shard
+  pulled a moving tag (the one `digest` in `matrix.json` was never read); all
+  11 notconf images are now pulled by digest, `compose.yaml` names the same
+  references, and the refresh procedure is in `tests/notconf/PINNED.md`.
+- **`yang-downloader` fetched every undated module twice.** The schema list has
+  one entry per format (yang, yin); dated modules were collapsed by name,
+  undated ones were not, so each was requested and written twice and counted
+  twice in "N saved".
+- **Generated clients raised `PydanticDeprecatedSince211`.** The RESTCONF choice
+  validator and both transports' `replace()` completeness guard read
+  `model_fields` off the *instance*, deprecated in pydantic 2.11 and removed in
+  V3, so every published client would break on a pydantic V3 upgrade (and a
+  test run printed ~100 warnings). They read it off the class now, and the
+  suite fails on any `PydanticDeprecationWarning` (`filterwarnings` in
+  `pyproject.toml`), so a template cannot reintroduce one silently.
+- **Dependencies with published advisories.** `uv.lock` moved `cryptography`
+  48.0.0 → 51.0.1 (CVE-2026-69247, CVE-2026-69248, CVE-2026-69249,
+  GHSA-537c-gmf6-5ccf), `urllib3` 2.7.0 → 2.8.1 (CVE-2026-97687,
+  CVE-2026-97688, CVE-2026-97689), `certifi` 2026.5.20 → 2026.11.20
+  (CVE-2026-144304) and `lxml` 6.1.3 → 6.2.1 (upstream security fixes for
+  GHSA-59qx-3jjv-x996), plus every other lock entry to its latest release
+  (`ncclient` 0.7.2, `paramiko` 5.1.0, `pydantic` 2.14.4, …). `pip-audit`
+  over the lock now reports no known vulnerability. ncclient 0.7.2 adds an
+  `auth_handler` parameter to `SSHSession._auth`; the key-passphrase-as-password
+  fallback documented in the credential contract is unchanged, re-verified by
+  `test_ncclient_tries_the_key_passphrase_as_a_password_after_key_failure`.
+- **Gate tools bumped:** `ruff` 0.17.7, `pyrefly` 1.5.3, `ty` 1.4.0. ty 1.4.0
+  renamed `unresolved-import` and reports the stub-less `from lxml import etree`
+  as `missing-module-member`; the 34 suppressions were renamed accordingly.
+
 ## [2026.11.2] - 2026-11-02
 
 ### Added

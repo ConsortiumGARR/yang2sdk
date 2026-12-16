@@ -5,7 +5,7 @@ from pydantic import ConfigDict, Field, AfterValidator
 from pydantic_xml import element, attr
 from enum import Enum
 
-from ._base import NetconfBaseModel, NetconfXmlModel, Decimal64, Uint64, Int64, Empty, check_pattern
+from ._base import NetconfBaseModel, NetconfXmlModel, Decimal64, Uint64, Int64, Empty, check_pattern, canonical_instance_identifier
 
 {# One nsmap for the whole module, declared on an intermediate base class.
 
@@ -52,6 +52,12 @@ class {{ enum.name }}(str, Enum):
 
 {% endfor %}
 {% for model in module.models %}
+{# See IRBuilder._alias_shadowed_names: a field named like a type it (or a
+   later field) references would rebind that name before the annotation reads
+   it. #}
+{% for alias, target in model.shadow_aliases %}
+{{ alias }} = {{ target }}
+{% endfor %}
 class {{ model.name }}({% if model.is_rpc_envelope %}_ModuleRpcBase{% else %}_ModuleBase{% endif %}, tag="{{ model.yang_name }}", ns="{{ model.ns_alias }}"):
     """{{ model.description }}"""
     {% if model.key_order %}

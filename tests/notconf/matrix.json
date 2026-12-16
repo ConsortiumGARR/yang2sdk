@@ -14,67 +14,77 @@
     {
       "package": "notconf",
       "tag": "latest",
+      "digest": "sha256:ed86a76cd659c3214fda44b5fc01ea38710d3205cf84facda891d76899c22d5b",
       "smoke": true,
       "notes": "base image, minimal modules"
     },
     {
       "package": "notconf-ietf",
       "tag": "latest",
+      "digest": "sha256:6e87fd61a76fe40ced394964090abe1724cf6ad48632fa83bc5313d1ee1879e9",
       "smoke": true,
-      "digest": "sha256:d175ae495b4b0f7b8b99a9eda0b7b0a0f9480e288007c90110e81878bb995b5e",
       "notes": "IETF device models; no NMDA cap (legacy RFC6241 path); config via /ds/running (RFC8527)"
     },
     {
       "package": "notconf-sros",
       "tag": "21.10",
+      "digest": "sha256:0a3471496006c465f30815cc356e29e78abd88970ee4ec2f2a0ba1149f5a936e",
       "smoke": false,
       "notes": "Nokia SROS"
     },
     {
       "package": "notconf-sros",
       "tag": "22.2",
+      "digest": "sha256:97c65284a538f778dc2b7233e53c8d8c9259b872fa86fde28bd1f3a16863d5a7",
       "smoke": true,
       "notes": "Nokia SROS latest"
     },
     {
       "package": "notconf-junos",
       "tag": "21.1R1",
+      "digest": "sha256:481f14e06789ee9635ecba8b4490123039984e11a4b637e78e01f2231c0e8abf",
       "smoke": false,
       "notes": "Juniper JUNOS"
     },
     {
       "package": "notconf-junos",
       "tag": "23.4R1",
+      "digest": "sha256:7e7bda7f6e0d3e5b0551ecf4aab53525abe583f0707d7403cf120df3533062c9",
       "smoke": true,
       "notes": "Juniper JUNOS latest"
     },
     {
       "package": "notconf-cisco-xr",
       "tag": "762",
+      "digest": "sha256:3b4424bc37406a232d327ebbb409bfcd1f34e915be2d253d4ffc465f7e1cb440",
       "smoke": false,
       "notes": "Cisco IOS XR"
     },
     {
       "package": "notconf-cisco-xr",
       "tag": "771",
+      "digest": "sha256:db7efe39411aaf9dd04a4cdbdb5185c48dcd295586891b4a44c6f152a3a0b41f",
       "smoke": false,
       "notes": "Cisco IOS XR"
     },
     {
       "package": "notconf-cisco-xr",
       "tag": "2411",
+      "digest": "sha256:e5c2145fce24df6582a96c674b97430c35c3c6d60617779755483ed753d3cbca",
       "smoke": true,
       "notes": "Cisco IOS XR latest-ish"
     },
     {
       "package": "notconf-cisco-xr",
       "tag": "2531",
+      "digest": "sha256:bc2a53968f2ce631496e40709e225d8f9cf494932552af41c46821106ef59fe9",
       "smoke": false,
       "notes": "Cisco IOS XR"
     },
     {
       "package": "notconf-cisco-nx",
       "tag": "10.4-4",
+      "digest": "sha256:9ddca45d148b2f41e7378d98d5bee0c37239fc60f7da3e12d96d801e1bdccab4",
       "smoke": true,
       "notes": "Cisco NX-OS"
     }

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "yang2sdk"
-version = "2026.11.2"
+version = "2026.12.15"
 description = "Generate a Pydantic-based IDE-friendly SDK from YANG modules."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -76,9 +76,9 @@ sdk-verify = "yang2sdk.cli.sdk_verify:main"
 #
 # Bump with: uv lock --upgrade-package ty, then re-run the gates (docs/dev.md)
 dev = [
-    "ruff==0.17.3",
-    "ty==0.0.95",
-    "pyrefly==1.4.0",
+    "ruff==0.17.7",
+    "ty==1.4.0",
+    "pyrefly==1.5.3",
     "pytest>=8.0.0",
     "pyyaml>=6.0.0",
 ]
@@ -89,6 +89,11 @@ markers = [
     "smoke: fast subset (latest tag per notconf family)",
     "integration: requires docker + pulled notconf images (needs NOTCONF_RUN_INTEGRATION=1)",
 ]
+# Generated clients ship to downstream projects: a pydantic deprecation in a
+# template is a future break of every published client, so it fails the suite
+# instead of scrolling past as one of ~100 warnings (instance `model_fields`
+# did exactly that until pydantic 2.11 deprecated it for V3 removal).
+filterwarnings = ["error::pydantic.warnings.PydanticDeprecationWarning"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/yang2sdk"]
