@@ -1123,6 +1123,21 @@ def test_the_generate_step_actually_generates_and_imports() -> None:
     assert "compileall" in shell
 
 
+def test_the_generate_step_imports_from_the_emitted_layout() -> None:
+    """`PYTHONPATH` must name the directory that holds the package.
+
+    The `src/` layout moved the package to `<out>/<pkg>/src/<pkg>`, while this
+    step kept `<out>` on the path. Python then resolved the *project* directory
+    as a namespace package, so v2026.12.15 was reported as failed over a
+    published wheel that works. The path is derived from `yang2sdk.layout`, so
+    moving the layout again fails here instead of during a release.
+    """
+    from yang2sdk.layout import package_dirs, package_name
+
+    _, package = package_dirs("/tmp/gen/out", package_name("verify", "1.0.0"))
+    assert f"PYTHONPATH={package.parent} " in _job_shell("verify-published")
+
+
 def test_the_release_notes_come_from_the_changelog_section() -> None:
     """One text read twice, so the page and the repository cannot drift."""
     shell = _job_shell("github-release")

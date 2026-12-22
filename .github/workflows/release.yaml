@@ -236,7 +236,7 @@ jobs:
             --device verify --device-version 1.0.0 \
             --yang-dir /tmp/gen \
             --output-dir /tmp/gen/out /tmp/gen/tmod.yang
-          PYTHONPATH=/tmp/gen/out /tmp/published/bin/python -c \
+          PYTHONPATH=/tmp/gen/out/verify_1_0_0/src /tmp/published/bin/python -c \
             "from verify_1_0_0 import RestconfClient; print('imported', RestconfClient.__name__)"
           find /tmp/gen/out -name '*.py' -print0 | xargs -0 \
             /tmp/published/bin/python -m compileall -q
