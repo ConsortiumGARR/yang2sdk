@@ -2277,10 +2277,8 @@ def test_diff_instances_classifies_and_collapses(tmp_path):
 
     assert diff["+"] == {}
     assert diff["~"]["/tid:system/hostname"] == ("old", "new")
-    assert diff["~"]["/tid:system/dns"] == (
-        ["1.1.1.1", "8.8.8.8"],
-        ["8.8.8.8", "1.1.1.1"],
-    )
+    # `dns` is ordered-by system: the server picks the order, so it is no change.
+    assert "/tid:system/dns" not in diff["~"]
     assert set(diff["-"]) == {
         "/tid:system/user[name='bob']",
         "/tid:system/user[name='alice']/tidadd:prefs",
@@ -2477,6 +2475,189 @@ def test_diff_and_edit_accept_a_slash_inside_a_predicate(tmp_path):
     assert [(etree.QName(leaf).localname, leaf.text) for leaf in user] == [
         ("name", "ethernet-1/1")
     ]
+
+
+USER_ORDERED_YANG = """module tuo {
+  yang-version 1.1;
+  prefix u;
+  namespace "urn:test:tuo";
+  revision 2026-01-01;
+
+  identity algo;
+  identity aes { base algo; }
+  identity des { base algo; }
+
+  container top {
+    leaf-list cipher { type string; ordered-by user; }
+    leaf-list algo { type identityref { base algo; } ordered-by user; }
+    leaf-list tag { type string; }
+    list rule {
+      key "name seq";
+      ordered-by user;
+      leaf name { type string; }
+      leaf seq { type uint8; }
+      leaf action { type string; }
+      list hop { key "id"; ordered-by user; leaf id { type string; } }
+    }
+    list port { key "id"; leaf id { type string; } }
+    list event { config false; ordered-by user; key "id"; leaf id { type string; } }
+  }
+}
+"""
+
+
+def _apply_user_ordered_edit(config, before):
+    """Apply an edit to `{list name: [entry, ...]}` as RFC 7950 Sec 7.7.9 / 7.8.6
+    tell the server to: one element at a time, in document order. An entry is
+    its value (leaf-list) or its tuple of key values (list)."""
+    from lxml import etree  # ty: ignore[missing-module-member] - lxml ships no stubs
+
+    yang = "{urn:ietf:params:xml:ns:yang:1}"
+    state = {name: list(entries) for name, entries in before.items()}
+    for element in config[0]:
+        name = etree.QName(element).localname
+        keys = {"rule": 2, "port": 1}.get(name)
+        entry = element.text if keys is None else tuple(k.text for k in element[:keys])
+        entries = state.setdefault(name, [])
+        if element.get("{urn:ietf:params:xml:ns:netconf:base:1.0}operation"):
+            entries.remove(entry)
+            continue
+        insert = element.get(f"{yang}insert")
+        if insert is None:
+            if entry not in entries:
+                entries.append(entry)
+            continue
+        if entry in entries:
+            entries.remove(entry)
+        if insert == "first":
+            entries.insert(0, entry)
+            continue
+        assert insert == "after"
+        if keys is None:
+            anchor = element.get(f"{yang}value")
+        else:
+            found = re.findall(r"\[tuo:[\w-]+='([^']*)'\]", element.get(f"{yang}key"))
+            assert len(found) == keys
+            anchor = tuple(found)
+        # The anchor MUST be an existing entry: index() raises otherwise.
+        entries.insert(entries.index(anchor) + 1, entry)
+    return state
+
+
+def test_user_ordered_nodes_are_listed_and_state_data_is_not(tmp_path):
+    out = _gen_netconf(USER_ORDERED_YANG, "tuo", tmp_path)
+    session = _import(out, "session_manager")
+
+    def path(*names):
+        return tuple(("urn:test:tuo", name) for name in names)
+
+    assert session.USER_ORDERED_LISTS == {
+        path("top", "rule"),
+        path("top", "rule", "hop"),
+    }
+    assert session.USER_ORDERED_LEAF_LISTS == {
+        path("top", "cipher"),
+        path("top", "algo"),
+    }
+
+
+def test_order_is_a_change_only_where_the_user_owns_it(tmp_path):
+    """RFC 7950 Sec 7.7.7: order is configuration only with `ordered-by user`."""
+    out = _gen_netconf(USER_ORDERED_YANG, "tuo", tmp_path)
+    session = _import(out, "session_manager")
+    models = _import(out, "data_models.tuo")
+
+    def dump(names):
+        return models.Top.model_validate(
+            {
+                "cipher": names,
+                "tag": names,
+                "port": [{"id": name} for name in names],
+                "rule": [{"name": name, "seq": 1} for name in names],
+            }
+        ).model_dump_instances("/tuo:top")
+
+    diff = session.diff_instances(dump(["a", "b"]), dump(["b", "a"]))
+    a, b = "[name='a'][seq='1']", "[name='b'][seq='1']"
+    assert (diff["+"], diff["-"]) == ({}, {})
+    assert diff["~"] == {
+        "/tuo:top/cipher": (["a", "b"], ["b", "a"]),
+        "/tuo:top/rule": ([a, b], [b, a]),
+    }
+
+    # A new entry that goes last needs no move: `+` already says it all.
+    diff = session.diff_instances(dump(["a"]), dump(["a", "b"]))
+    assert "/tuo:top/rule" not in diff["~"]
+
+
+def test_user_ordered_edit_reaches_the_intended_order(tmp_path):
+    """Every order over a small alphabet, additions and removals included."""
+    from itertools import permutations
+
+    out = _gen_netconf(USER_ORDERED_YANG, "tuo", tmp_path)
+    session = _import(out, "session_manager")
+    models = _import(out, "data_models.tuo")
+
+    def dump(names):
+        return models.Top.model_validate(
+            {
+                "cipher": names,
+                "rule": [
+                    {"name": name, "seq": 1, "action": f"{name}{len(names)}"}
+                    for name in names
+                ],
+            }
+        ).model_dump_instances("/tuo:top")
+
+    def state(names):
+        return {"cipher": list(names), "rule": [(name, "1") for name in names]}
+
+    orders = [list(p) for size in (1, 2, 3, 4) for p in permutations("abcd", size)]
+    for old in (["a"], ["a", "b", "c"], ["d", "b"]):
+        for new in orders:
+            diff = session.diff_instances(dump(old), dump(new))
+            config = session.build_config(diff, session.MODULE_NAMESPACES)
+            if len(config) == 0:
+                assert old == new
+                continue
+            assert _apply_user_ordered_edit(config, state(old)) == state(new), (
+                old,
+                new,
+            )
+
+
+def test_user_ordered_edit_nests_and_binds_the_anchor_prefix(tmp_path):
+    """A nested reorder must not create its outer entry out of turn, and the
+    QNames in `yang:key` / `yang:value` need their prefix declared too."""
+    out = _gen_netconf(USER_ORDERED_YANG, "tuo", tmp_path)
+    session = _import(out, "session_manager")
+    models = _import(out, "data_models.tuo")
+
+    def dump(rules, hops, algos):
+        return models.Top.model_validate(
+            {
+                "algo": algos,
+                "rule": [
+                    {"name": name, "seq": 1, "hop": [{"id": hop} for hop in hops]}
+                    for name in rules
+                ],
+            }
+        ).model_dump_instances("/tuo:top")
+
+    diff = session.diff_instances(
+        dump(["a", "b", "c"], ["1", "2"], ["tuo:aes", "tuo:des"]),
+        dump(["c", "b", "a"], ["2", "1"], ["tuo:des", "tuo:aes"]),
+    )
+    config = session.build_config(diff, session.MODULE_NAMESPACES)
+    session.bind_module_prefixes(config, session.MODULE_NAMESPACES)
+    rules = config.findall(".//{urn:test:tuo}rule")
+    assert [rule[0].text for rule in rules] == ["c", "b", "a"]
+    yang = "{urn:ietf:params:xml:ns:yang:1}"
+    assert rules[1].get(f"{yang}key") == "[tuo:name='c'][tuo:seq='1']"
+    for element in config.iter():
+        for value in (element.get(f"{yang}key"), element.get(f"{yang}value")):
+            if value and ":" in value:
+                assert element.nsmap["tuo"] == "urn:test:tuo"
 
 
 def test_data_retrieve_sends_one_multi_root_filter(tmp_path):

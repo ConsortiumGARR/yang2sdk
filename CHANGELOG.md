@@ -18,6 +18,17 @@ documented — a date-versioned scheme carries no compatibility promise.
   as `Documentation`. Zensical is pinned in a new `docs` dependency group, so
   it is never installed with the package.
 
+### Changed
+
+- **NETCONF diffs follow `ordered-by`.** Leaf-lists used to be compared as
+  sequences whatever the model said, so a server returning a system-ordered one
+  in its own order was a change that never went away; lists in another order
+  were never a change at all. Order now counts only with `ordered-by user`
+  (RFC 7950 §7.7.7): a reordered list is a `~` keyed by the list, and the edit
+  places entries with `yang:insert` (§7.7.9, §7.8.6). A leaf-list edit no longer
+  removes and re-adds the values it keeps. The order is the maps' iteration
+  order: maps saved with `model_dump_instances_json()` need `sort_keys=False`.
+
 ### Fixed
 
 - **NETCONF `reconcile()` sent every list key twice.** `model_dump_instances()`

@@ -53,7 +53,15 @@ MODULE_NAMESPACES: dict[str, str] = {{ module_namespaces_literal }}
 # module -> namespace, which is the compile-time map above.
 
 NETCONF_NS = "urn:ietf:params:xml:ns:netconf:base:1.0"
+#: Namespace of the `insert`/`key`/`value` edit attributes (RFC 7950 Sec 5.3.1).
+YANG_NS = "urn:ietf:params:xml:ns:yang:1"
 _MISSING = object()
+
+#: Data path ``((namespace, name), ...)`` of every ``ordered-by user`` list and
+#: leaf-list. Everywhere else the server picks the order (RFC 7950 Sec 7.7.7),
+#: so an order difference is not a configuration difference.
+USER_ORDERED_LISTS: frozenset[tuple[tuple[str, str], ...]] = {{ user_ordered_lists_literal }}
+USER_ORDERED_LEAF_LISTS: frozenset[tuple[tuple[str, str], ...]] = {{ user_ordered_leaf_lists_literal }}
 
 
 def split_instance_path(path: str) -> list[str]:
@@ -359,6 +367,57 @@ def _lineage(path: str) -> list[str]:
     return lineage
 
 
+def _entry_orders(paths: Iterable[str]) -> dict[str, list[str]]:
+    """Entry order of every ``ordered-by user`` list met in ``paths``.
+
+    ``{list path: [entry predicates, ...]}``, in the order the paths come in.
+    """
+    orders: dict[str, dict[str, None]] = {}
+    for path in paths if USER_ORDERED_LISTS else ():
+        parent = ""
+        module: str | None = None
+        schema: tuple[tuple[str, str], ...] = ()
+        for raw in split_instance_path(path):
+            prefix, name, predicates = parse_instance_path_segment(raw)
+            module = prefix or module
+            schema += ((MODULE_NAMESPACES.get(module or "", ""), name),)
+            if predicates and schema in USER_ORDERED_LISTS:
+                node = raw.split("[", 1)[0]
+                orders.setdefault(f"{parent}/{node}", {})[raw[len(node):]] = None
+            parent = f"{parent}/{raw}"
+    return {path: list(entries) for path, entries in orders.items()}
+
+
+def _schema_path(path: str) -> tuple[tuple[str, str], ...]:
+    """``((namespace, name), ...)`` of an instance path, without its predicates."""
+    module: str | None = None
+    schema: list[tuple[str, str]] = []
+    for raw in split_instance_path(path):
+        prefix, name, _ = parse_instance_path_segment(raw)
+        module = prefix or module
+        schema.append((MODULE_NAMESPACES.get(module or "", ""), name))
+    return tuple(schema)
+
+
+def _moves(old: list[Any], new: list[Any]) -> list[tuple[Any, Any]]:
+    """The inserts that turn the order ``old`` into ``new``: ``(item, item before it)``.
+
+    Applied one at a time, in order, as the server does (RFC 7950 Sec 7.7.9,
+    7.8.6). ``_MISSING`` stands for "first". Items of ``old`` that are not in
+    ``new`` are taken as already removed.
+    """
+    current = [item for item in old if item in new]
+    moves: list[tuple[Any, Any]] = []
+    for index, item in enumerate(new):
+        if index < len(current) and current[index] == item:
+            continue
+        if item in current:
+            current.remove(item)
+        current.insert(index, item)
+        moves.append((item, new[index - 1] if index else _MISSING))
+    return moves
+
+
 def _is_key_leaf(path: str) -> bool:
     """True when the last node is a key of the list entry that holds it.
 
@@ -463,10 +522,13 @@ def diff_instances(
 ) -> InstanceDiff:
     """Classify two ``model_dump_instances()`` maps into ``{+, ~, -}``.
 
-    Leaf-lists are compared as ordered sequences: any difference (reorder,
-    add, remove) is one ``~`` keyed by the leaf-list node, carrying
-    ``(running_sequence, intended_sequence)``. ``-`` is already collapsed, so
-    ``plan()`` and ``reconcile()`` need only the diff.
+    A leaf-list that differs is one ``~`` keyed by the leaf-list node, carrying
+    ``(running values, intended values)``. Order counts only when it is
+    ``ordered-by user`` (RFC 7950 Sec 7.7.7). A list with that statement whose
+    entries are in another order is a ``~`` keyed by the list, carrying the two
+    orders as key predicates; new entries that only go last are plain ``+``.
+    The order is the maps' iteration order, so do not sort them. ``-`` is
+    already collapsed: ``plan()`` and ``reconcile()`` need only the diff.
     """
     running, running_lists = _split_leaf_lists(running_map)
     intended, intended_lists = _split_leaf_lists(intended_map)
@@ -474,7 +536,17 @@ def diff_instances(
     for node in dict.fromkeys([*running_lists, *intended_lists]):
         old = list(running_lists.get(node, {}).values())
         new = list(intended_lists.get(node, {}).values())
-        if old != new:
+        if set(old) != set(new) or (
+            old != new and _schema_path(node) in USER_ORDERED_LEAF_LISTS
+        ):
+            changed[node] = (old, new)
+
+    running_orders = _entry_orders(running_map)
+    for node, new in _entry_orders(intended_map).items():
+        old = running_orders.get(node, [])
+        appended = [entry for entry in old if entry in new]
+        appended += [entry for entry in new if entry not in old]
+        if new != appended:
             changed[node] = (old, new)
 
     added: dict[str, Any] = {}
@@ -523,6 +595,84 @@ def _lexical(value: Any) -> str:
     return str(value)
 
 
+_OPERATION = "{" + NETCONF_NS + "}operation"
+
+
+def _edit_nsmap(attributes: Mapping[str, str]) -> dict[str, str]:
+    """The prefixes to declare for the edit attributes of one element."""
+    return {
+        prefix: namespace
+        for prefix, namespace in (("nc", NETCONF_NS), ("yang", YANG_NS))
+        if any(name.startswith("{" + namespace + "}") for name in attributes)
+    }
+
+
+def _insert_after(attribute: str, anchor: Any) -> dict[str, str]:
+    """The ``yang:insert`` attributes placing an entry after ``anchor``, or first.
+
+    ``attribute`` names the anchor: ``value`` on a leaf-list (RFC 7950
+    Sec 7.7.9), ``key`` on a list (Sec 7.8.6).
+    """
+    if anchor is _MISSING:
+        return {"{" + YANG_NS + "}insert": "first"}
+    return {
+        "{" + YANG_NS + "}insert": "after",
+        "{" + YANG_NS + "}" + attribute: anchor,
+    }
+
+
+def _leaf_list_edit(
+    old: Iterable[Any], new: Iterable[Any], schema: tuple[tuple[str, str], ...]
+) -> list[tuple[dict[str, str], Any]]:
+    """``(attributes, value)`` of each element that turns ``old`` into ``new``."""
+    old, new = list(old), list(new)
+    entries: list[tuple[dict[str, str], Any]] = [
+        ({_OPERATION: "remove"}, value) for value in old if value not in new
+    ]
+    if schema not in USER_ORDERED_LEAF_LISTS:
+        return entries + [({}, value) for value in new if value not in old]
+    for value, previous in _moves(old, new):
+        if previous is not _MISSING:
+            previous = _lexical(previous)
+            if schema in INSTANCE_IDENTIFIER_NODES:
+                previous = instance_identifier_to_xml(previous)
+        entries.append((_insert_after("value", previous), value))
+    return entries
+
+
+def _insert_list_order(
+    tree: dict,
+    path: str,
+    old: list[str],
+    new: list[str],
+    module_namespaces: Mapping[str, str],
+) -> None:
+    """Position the entries of an ``ordered-by user`` list."""
+    modules = {namespace: name for name, namespace in module_namespaces.items()}
+    for entry, previous in _moves(old, new):
+        if previous is not _MISSING:
+            # The `key` attribute holds the predicates of the entry's full
+            # instance-identifier, so each key name is qualified (Sec 7.8.6).
+            segments = parse_instance_path(path + previous, module_namespaces)
+            schema = tuple((ns, tag) for ns, tag, _ in segments)
+            namespace, _, keys = segments[-1]
+            previous = "".join(
+                f"[{modules[namespace]}:{key}="
+                + _quoted(
+                    instance_identifier_to_xml(value)
+                    if (*schema, (namespace, key)) in INSTANCE_IDENTIFIER_NODES
+                    else value
+                )
+                + "]"
+                for key, value in keys.items()
+            )
+        _insert(
+            tree,
+            parse_instance_path(path + entry, module_namespaces),
+            attributes=_insert_after("key", previous),
+        )
+
+
 def _path_key(segment: tuple[str, str, dict[str, str]]) -> tuple[str, str, tuple]:
     namespace, tag, keys = segment
     return (namespace, tag, tuple(keys.items()))
@@ -534,7 +684,8 @@ def _insert(
     *,
     value: Any = _MISSING,
     operation: str | None = None,
-    leaf_list: list[tuple[str | None, Any]] | None = None,
+    attributes: Mapping[str, str] | None = None,
+    leaf_list: list[tuple[dict[str, str], Any]] | None = None,
 ) -> None:
     # A key leaf is rendered from its entry's predicate. Inserting it as a
     # child too would send the leaf twice, so it only makes the entry exist.
@@ -563,7 +714,7 @@ def _insert(
                 "segment": segment,
                 "children": {},
                 "value": _MISSING,
-                "operation": None,
+                "attributes": {},
                 "leaf_list": None,
             }
         node = node_map[key]
@@ -573,7 +724,9 @@ def _insert(
     if value is not _MISSING:
         node["value"] = value
     if operation is not None:
-        node["operation"] = operation
+        node["attributes"][_OPERATION] = operation
+    if attributes is not None:
+        node["attributes"].update(attributes)
     if leaf_list is not None:
         node["leaf_list"] = leaf_list
 
@@ -583,20 +736,22 @@ def _render(node_map: dict, parent: etree._Element) -> None:
         namespace, tag, keys = node["segment"]
         if node["leaf_list"] is not None:
             # A leaf-list has no wrapper element; its entries are repeated
-            # siblings (RFC 7950 Sec 7.7). Remove old values, then merge the
-            # intended ones in order.
-            for operation, value in node["leaf_list"]:
-                element = etree.SubElement(parent, "{" + namespace + "}" + tag)
-                if operation:
-                    element.set("{" + NETCONF_NS + "}operation", operation)
+            # siblings (RFC 7950 Sec 7.7), processed in document order.
+            for attributes, value in node["leaf_list"]:
+                element = etree.SubElement(
+                    parent,
+                    "{" + namespace + "}" + tag,
+                    attributes,
+                    nsmap=_edit_nsmap(attributes),
+                )
                 element.text = _lexical(value)
             continue
 
         element = etree.Element(
-            "{" + namespace + "}" + tag, nsmap={None: namespace}
+            "{" + namespace + "}" + tag,
+            node["attributes"],
+            nsmap={None: namespace, **_edit_nsmap(node["attributes"])},
         )
-        if node["operation"]:
-            element.set("{" + NETCONF_NS + "}operation", node["operation"])
         for key, key_value in keys.items():
             key_element = etree.SubElement(element, "{" + namespace + "}" + key)
             key_element.text = key_value
@@ -611,23 +766,29 @@ def build_config(
 ) -> etree._Element:
     """Build one ``<config>`` from ``{+, ~, -}``: the surgical edit body."""
     tree: dict = {}
+    changes: list[tuple[list[tuple[str, str, dict[str, str]]], Any, Any]] = []
+    orders: list[tuple[int, str, Any, Any]] = []
+    for path, (old, new) in diff["~"].items():
+        segments = parse_instance_path(path, module_namespaces)
+        if tuple((ns, tag) for ns, tag, _ in segments) in USER_ORDERED_LISTS:
+            orders.append((len(segments), path, old, new))
+        else:
+            changes.append((segments, old, new))
+    # Moves are processed in document order and each one names the entry before
+    # it, so they enter the tree first; an outer list goes before a nested one,
+    # whose edit would otherwise create the outer entry out of turn.
+    for _, path, old, new in sorted(orders, key=lambda order: order[0]):
+        _insert_list_order(tree, path, old, new, module_namespaces)
+
     for path, value in diff["+"].items():
         _insert(tree, parse_instance_path(path, module_namespaces), value=value)
 
-    for path, pair in diff["~"].items():
-        old, new = pair
+    for segments, old, new in changes:
         if isinstance(old, (list, tuple)) and isinstance(new, (list, tuple)):
-            entries: list[tuple[str | None, Any]] = [
-                ("remove", item) for item in old
-            ]
-            entries.extend((None, item) for item in new)
-            _insert(
-                tree,
-                parse_instance_path(path, module_namespaces),
-                leaf_list=entries,
-            )
+            schema = tuple((ns, tag) for ns, tag, _ in segments)
+            _insert(tree, segments, leaf_list=_leaf_list_edit(old, new, schema))
         else:
-            _insert(tree, parse_instance_path(path, module_namespaces), value=new)
+            _insert(tree, segments, value=new)
 
     for removal in diff["-"].values():
         _insert(
@@ -910,13 +1071,18 @@ def bind_module_prefixes(element: etree._Element, module_namespaces: dict[str, s
     """
     qualify_instance_identifiers(element)
     used: dict[str, str] = {}
+    anchors = ("{" + YANG_NS + "}key", "{" + YANG_NS + "}value")
     for el in element.iter():
-        if el.text and ":" in el.text:
+        if not isinstance(el.tag, str):
+            continue
+        for text in (el.text, *(el.get(name) for name in anchors)):
+            if not text or ":" not in text:
+                continue
             # An identityref is one QName; an instance-identifier carries one per
             # step/predicate ('/ne:ne/ne:shelf[ne:id=...]', RFC 7950 Sec 9.13.2).
             # Splitting at the first ':' read '/ne:ne/...' as prefix '/ne', so
             # instance-identifiers were sent with their prefix unbound.
-            for prefix in _VALUE_PREFIX.findall(el.text):
+            for prefix in _VALUE_PREFIX.findall(text):
                 if prefix in module_namespaces and prefix not in (el.nsmap or {}):
                     used[prefix] = module_namespaces[prefix]
     if used:

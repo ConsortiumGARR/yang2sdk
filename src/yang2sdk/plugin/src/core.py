@@ -609,15 +609,19 @@ class Yang2Netconf(plugin.PyangPlugin):
         # this to the client makes the write path namespace-complete without
         # depending on the peer advertising the module in its <hello>.
         merged_module_namespaces: dict[str, str] = {}
-        # Data paths of the instance-identifier leaves, merged across the roots:
-        # the model-free plan builder writes their values in the XML form
-        # (RFC 7950 Sec 9.13.2), which it cannot tell from a plain string.
-        instance_identifier_nodes: set[tuple[tuple[str, str], ...]] = set()
+        # Data paths the model-free plan builder needs, merged across the roots:
+        # the instance-identifier leaves, whose values it writes in the XML form
+        # (RFC 7950 Sec 9.13.2), and the `ordered-by user` nodes, whose entry
+        # order it compares and restores (Sec 7.7.7).
+        wire_nodes: dict[str, set[tuple[tuple[str, str], ...]]] = {
+            "instance_identifier_nodes": set(),
+            "user_ordered_lists": set(),
+            "user_ordered_leaf_lists": set(),
+        }
         for ir_module in ir_modules:
             merged_module_namespaces.update(getattr(ir_module, "module_namespaces", {}))
-            instance_identifier_nodes.update(
-                getattr(ir_module, "instance_identifier_nodes", ())
-            )
+            for name, nodes in wire_nodes.items():
+                nodes.update(getattr(ir_module, name))
 
         for target_path, template_path in static_files.items():
             full_path = os.path.join(str(package_dir), target_path)
@@ -625,9 +629,10 @@ class Yang2Netconf(plugin.PyangPlugin):
                 f.write(
                     env.get_template(template_path).render(
                         module_namespaces_literal=repr(merged_module_namespaces),
-                        instance_identifier_nodes_literal=(
-                            f"frozenset({sorted(instance_identifier_nodes)!r})"
-                        ),
+                        **{
+                            f"{name}_literal": f"frozenset({sorted(nodes)!r})"
+                            for name, nodes in wire_nodes.items()
+                        },
                     )
                 )
 
