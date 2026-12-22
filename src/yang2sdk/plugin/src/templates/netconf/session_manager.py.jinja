@@ -348,6 +348,20 @@ def _is_leaf_list_entry(path: str) -> bool:
     return len(predicates) == 1 and predicates[0][0] == "."
 
 
+def _is_key_leaf(path: str) -> bool:
+    """True when the last node is a key of the list entry that holds it.
+
+    Its value is already in the entry's predicate. A same-named leaf augmented
+    from another module is qualified (RFC 7951 Sec 6.11), so it is not a key.
+    """
+    segments = split_instance_path(path)
+    if len(segments) < 2:
+        return False
+    prefix, name, _ = parse_instance_path_segment(segments[-1])
+    _, _, predicates = parse_instance_path_segment(segments[-2])
+    return prefix is None and any(key == name for key, _ in predicates)
+
+
 def _leaf_list_base(path: str) -> str:
     head, _, last = path.rpartition("/")
     bracket = last.find("[")
@@ -409,6 +423,9 @@ def _collapse_removals(
     A key leaf cannot be deleted (RFC 7950 Sec 7.8.2), and deleting a
     container that still has an intended child would delete that child. So
     walk up while the parent has no intended descendant, and remove there.
+
+    A key leaf that does not collapse belongs to an entry that stays: the
+    intent only left it out, since the predicates carry it. It is no removal.
     """
     intended = list(intended_keys)
     groups: dict[str, dict[str, Any]] = {}
@@ -421,6 +438,8 @@ def _collapse_removals(
             if any(k == parent or k.startswith(parent + "/") for k in intended):
                 break
             ancestor = parent
+        if ancestor == path and _is_key_leaf(path):
+            continue
         groups.setdefault(ancestor, {})[path] = value
 
     collapsed: dict[str, Removal] = {}
@@ -507,6 +526,24 @@ def _insert(
     operation: str | None = None,
     leaf_list: list[tuple[str | None, Any]] | None = None,
 ) -> None:
+    # A key leaf is rendered from its entry's predicate. Inserting it as a
+    # child too would send the leaf twice, so it only makes the entry exist.
+    if len(segments) > 1:
+        entry_namespace, entry_tag, keys = segments[-2]
+        namespace, tag, _ = segments[-1]
+        if namespace == entry_namespace and tag in keys:
+            if operation is not None:
+                raise ValueError(
+                    f"cannot {operation} key leaf {tag!r} of list entry "
+                    f"{entry_tag!r}: remove the list entry instead"
+                )
+            if value is not _MISSING and _lexical(value) != keys[tag]:
+                raise ValueError(
+                    f"conflicting values for key {tag!r} of list entry "
+                    f"{entry_tag!r}: {keys[tag]!r} in the path, {value!r} given"
+                )
+            segments, value = segments[:-1], _MISSING
+
     node_map = tree
     node: dict | None = None
     for segment in segments:

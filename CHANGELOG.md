@@ -18,6 +18,21 @@ documented — a date-versioned scheme carries no compatibility promise.
   as `Documentation`. Zensical is pinned in a new `docs` dependency group, so
   it is never installed with the package.
 
+### Fixed
+
+- **NETCONF `reconcile()` sent every list key twice.** `model_dump_instances()`
+  emits the key leaf beside its predicate, and `build_config()` rendered both,
+  so a new list entry went out as `<port><name>1</name><name>1</name>…`,
+  which is not a valid instance of a leaf. The key is now sent once, from the
+  predicate; a predicate and a key leaf that disagree raise `ValueError`.
+  Pinned by `tests/test_matrix.py::test_build_config_sends_each_list_key_once`.
+- **NETCONF `diff_instances()` asked to remove the key of an entry it kept.**
+  An intended map may omit the key leaves, but the running map always has them,
+  so they were classified as removals and sent as `operation="remove"` on the
+  key. They are no longer removals; a hand-built `Removal` of a key leaf raises
+  `ValueError`. Pinned by
+  `::test_diff_instances_never_removes_the_key_of_a_kept_entry`.
+
 ## [2026.12.15] - 2026-12-15
 
 ### Added

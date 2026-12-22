@@ -2347,6 +2347,97 @@ def test_build_config_emits_one_surgical_edit(tmp_path):
     assert user[0].text == "bob"
 
 
+def test_build_config_sends_each_list_key_once(tmp_path):
+    """A `+` key leaf is the entry's own predicate, never a second element.
+
+    `model_dump_instances()` emits the key leaf next to the predicate, so the
+    documented dump -> diff -> reconcile flow rendered `<name>` twice for every
+    new list entry. An entry holding nothing but its keys must still be created.
+    """
+    from lxml import etree  # ty: ignore[missing-module-member] - lxml ships no stubs
+
+    out = _gen_netconf(INSTANCE_ID_YANG, "tid", tmp_path)
+    session = _import(out, "session_manager")
+    models = _import(out, "data_models.tid")
+
+    intended = models.System.model_validate(
+        {
+            "user": [{"name": "alice", "enabled": True}, {"name": "bob"}],
+            "server": [{"ip": "192.0.2.1", "port": 80}],
+            "flag": [{"on": True}],
+            "marker": [{"tag": ""}],
+            "mode": [{"m": "foo-bar", "note": "n"}],
+        }
+    ).model_dump_instances("/tid:system")
+    diff = session.diff_instances({}, intended)
+    system = session.build_config(diff, session.MODULE_NAMESPACES)[0]
+
+    assert [
+        [(etree.QName(leaf).localname, leaf.text) for leaf in entry] for entry in system
+    ] == [
+        [("name", "alice"), ("enabled", "true")],
+        [("name", "bob")],
+        [("ip", "192.0.2.1"), ("port", "80")],
+        [("on", "true")],
+        [("tag", "")],
+        [("m", "foo-bar"), ("note", "n")],
+    ]
+
+    # A same-named leaf augmented from another module is not the key.
+    namespaces = {**session.MODULE_NAMESPACES, "other": "urn:test:other"}
+    augmented = session.InstanceDiff(
+        {"/tid:system/user[name='alice']/other:name": "x"}, {}, {}
+    )
+    user = session.build_config(augmented, namespaces)[0][0]
+    assert [(leaf.tag, leaf.text) for leaf in user] == [
+        ("{urn:test:tid}name", "alice"),
+        ("{urn:test:other}name", "x"),
+    ]
+
+    # A predicate and a key leaf naming two entries have no single meaning.
+    conflicting = session.InstanceDiff(
+        {"/tid:system/user[name='alice']/name": "bob"}, {}, {}
+    )
+    with pytest.raises(ValueError, match="conflicting values"):
+        session.build_config(conflicting, session.MODULE_NAMESPACES)
+
+
+def test_diff_instances_never_removes_the_key_of_a_kept_entry(tmp_path):
+    """An intent may omit the key leaves (the predicates carry them).
+
+    The running map always has them, so they used to come out as removals and
+    the edit asked the device to delete the key of an entry it had to keep.
+    """
+    out = _gen_netconf(INSTANCE_ID_YANG, "tid", tmp_path)
+    session = _import(out, "session_manager")
+
+    alice = "/tid:system/user[name='alice']"
+    running = {f"{alice}/name": "alice", f"{alice}/enabled": True}
+    diff = session.diff_instances(running, {f"{alice}/enabled": False})
+    assert diff["-"] == {}
+    assert diff["~"] == {f"{alice}/enabled": (True, False)}
+
+    # A whole entry still collapses, and still lists its key among its leaves.
+    gone = session.diff_instances(running, {"/tid:system/hostname": "r1"})
+    assert gone["-"][alice].kind == "list-entry"
+    assert gone["-"][alice].leaves == running
+
+    # A same-named leaf augmented from another module is an ordinary leaf.
+    augmented = f"{alice}/other:name"
+    diff = session.diff_instances(
+        {**running, augmented: "x"}, {f"{alice}/enabled": True}
+    )
+    assert list(diff["-"]) == [augmented]
+
+    # A hand-built removal of a key is a mistake, not an edit to send.
+    removal = session.Removal(path=f"{alice}/name", kind="leaf")
+    with pytest.raises(ValueError, match="remove the list entry"):
+        session.build_config(
+            session.InstanceDiff({}, {}, {removal.path: removal}),
+            session.MODULE_NAMESPACES,
+        )
+
+
 def test_data_retrieve_sends_one_multi_root_filter(tmp_path):
     """`Data.retrieve()` selects compiled roots in one subtree filter."""
     from lxml import etree  # ty: ignore[missing-module-member] - lxml ships no stubs
