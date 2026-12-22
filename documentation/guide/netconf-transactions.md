@@ -114,6 +114,12 @@ Values are printed as they are, passwords included.
     including nodes the device created by itself. If you manage only part of
     the configuration, restrict **both** maps to that part first.
 
+    Restricted maps make removals dangerous. The diff cannot see what you left
+    out, so when the last mapped leaf of a container goes, it removes the
+    **whole container**, unmapped nodes included, up to the top-level node.
+    Always read `d.removed` before applying. To delete a single leaf, build the
+    removal yourself: `InstanceDiff({}, {}, {path: Removal(path, "leaf")})`.
+
 Order is a change only for `ordered-by user` nodes (RFC 7950 §7.7.7). A
 reordered list appears as `~ <list path> (order)`, and the edit moves its
 entries with `yang:insert`. Everywhere else the device picks the order and the
