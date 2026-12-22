@@ -2349,7 +2349,7 @@ def test_build_config_sends_each_list_key_once(tmp_path):
     """A `+` key leaf is the entry's own predicate, never a second element.
 
     `model_dump_instances()` emits the key leaf next to the predicate, so the
-    documented dump -> diff -> reconcile flow rendered `<name>` twice for every
+    documented dump -> diff -> apply flow rendered `<name>` twice for every
     new list entry. An entry holding nothing but its keys must still be created.
     """
     from lxml import etree  # ty: ignore[missing-module-member] - lxml ships no stubs
@@ -2803,7 +2803,7 @@ def test_plan_falls_back_to_candidate_and_refuses_a_dirty_one(tmp_path):
         raise AssertionError("the datastores must not be read")
 
     held = _plan_client(session, _held_locks={"candidate"}, retrieve=no_read)
-    assert session.NetconfClient.reconcile(held, diff) is True
+    assert session.NetconfClient.apply(held, diff) is True
     assert [event[0] for event in held.events] == ["edit", "validate", "commit"]
 
     clean = _plan_client(session, retrieve=no_read)
@@ -2839,15 +2839,155 @@ def test_plan_falls_back_when_test_only_is_rejected(tmp_path):
     assert any(event[0] == "discard_changes" for event in client.events)
 
 
-def test_reconcile_commits_even_when_auto_commit_is_false(tmp_path):
-    """`plan` is expected first, so `reconcile` commits by default; auto_commit
+def test_print_diff_shows_every_leaf_created_changed_and_deleted(tmp_path):
+    out = _gen_netconf(USER_ORDERED_YANG, "tuo", tmp_path)
+    session = _import(out, "session_manager")
+    rule = "/tuo:top/rule[name='a/b'][seq='1']"
+
+    diff = session.InstanceDiff(
+        {"/tuo:top/port[id='2']/id": "2"},
+        {
+            f"{rule}/action": ("deny", "permit\nlog"),
+            "/tuo:top/tag": (["x"], ["x", "y"]),
+            "/tuo:top/rule": (["[name='a']", "[name='b']"], ["[name='b']"]),
+        },
+        {
+            f"{rule}/hop[id='1']": session.Removal(
+                f"{rule}/hop[id='1']", "list-entry", {f"{rule}/hop[id='1']/id": "1"}
+            ),
+            "/tuo:top/flag": session.Removal(
+                "/tuo:top/flag", "leaf", {"/tuo:top/flag": True}
+            ),
+        },
+    )
+    assert str(diff).splitlines() == [
+        "+ /tuo:top/port[id='2']/id: 2",
+        f"~ {rule}/action: deny → 'permit\\nlog'",
+        "~ /tuo:top/tag: [x] → [x, y]",
+        "~ /tuo:top/rule (order): [[name='a'], [name='b']] → [[name='b']]",
+        f"- {rule}/hop[id='1']  (list-entry)",
+        "    - id: 1",
+        "- /tuo:top/flag: true",
+    ]
+    assert str(session.diff_instances({}, {})) == "(no changes)"
+
+
+def _rpc_error(tag):
+    class Rejected(RuntimeError):
+        rpc_error_tag = tag
+
+    return Rejected(f"NETCONF RPC Error: {tag}")
+
+
+def _raiser(error):
+    def call(*args, **kwargs):
+        raise error
+
+    return call
+
+
+def test_plan_reports_a_rejection_and_keeps_the_xml(tmp_path):
+    """A device's "no" is the answer plan() was asked for, not a failure to
+    plan: it comes back with the message. A transport error still raises."""
+    out = _gen_netconf(INSTANCE_ID_YANG, "tid", tmp_path)
+    session = _import(out, "session_manager")
+    diff = session.InstanceDiff({"/tid:system/hostname": "r1"}, {}, {})
+    plan = session.NetconfClient.plan
+
+    for overrides, validated in (
+        ({"edit": _raiser(_rpc_error("bad-element"))}, "edit"),
+        ({"validate": _raiser(_rpc_error("operation-failed"))}, "datastore"),
+        (
+            {"edit": _raiser(_rpc_error("bad-element")), "has_validate_1_1": True},
+            "syntax",
+        ),
+    ):
+        client = _plan_client(session, **overrides)
+        result = plan(client, diff)
+        assert (result.ok, result.validated) == (False, validated)
+        assert len(result.errors) == 1 and "NETCONF RPC Error" in result.errors[0]
+        assert "<hostname>r1</hostname>" in result.xml
+        names = [event[0] for event in client.events]
+        assert "commit" not in names
+        if validated != "syntax":
+            assert names[-2:] == ["discard_changes", "unlock"]
+
+    # test-only refused as such and no candidate to stage on: no verdict.
+    client = _plan_client(
+        session,
+        has_validate_1_1=True,
+        has_candidate=False,
+        edit=_raiser(_rpc_error("operation-not-supported")),
+    )
+    result = plan(client, diff)
+    assert (result.ok, result.validated) == (None, "none")
+    assert result.errors
+
+    # No <rpc-error>, no verdict: the session failed, and the caller must know.
+    client = _plan_client(session, edit=_raiser(RuntimeError("session is closed")))
+    with pytest.raises(RuntimeError, match="session is closed"):
+        plan(client, diff)
+
+
+def test_plan_xml_is_what_apply_sends(tmp_path):
+    """The printed message has the values in their wire form, prefixes bound."""
+    from lxml import etree  # ty: ignore[missing-module-member] - lxml ships no stubs
+
+    out = _gen_netconf(USER_ORDERED_YANG, "tuo", tmp_path)
+    session = _import(out, "session_manager")
+    sent = []
+
+    def edit(config, **kwargs):
+        sent.append(etree.tostring(config, pretty_print=True, encoding="unicode"))
+        return True
+
+    client = _plan_client(session, edit=edit)
+    diff = session.InstanceDiff({}, {"/tuo:top/algo": ([], ["tuo:aes"])}, {})
+    result = session.NetconfClient.plan(client, diff)
+    assert 'xmlns:tuo="urn:test:tuo"' in result.xml
+    assert session.NetconfClient.apply(client, diff) is True
+    assert sent == [result.xml, result.xml]
+
+
+def test_apply_without_a_candidate_locks_running(tmp_path):
+    """RFC 6241 Sec 8.5.1: lock running before writing it. A denied lock stops
+    the edit; a failed edit still releases the lock."""
+    out = _gen_netconf(INSTANCE_ID_YANG, "tid", tmp_path)
+    session = _import(out, "session_manager")
+    diff = session.InstanceDiff({"/tid:system/hostname": "r1"}, {}, {})
+    apply = session.NetconfClient.apply
+
+    def client_for(**overrides):
+        return _plan_client(
+            session, has_candidate=False, default_target="running", **overrides
+        )
+
+    client = client_for()
+    assert apply(client, diff) is True
+    assert [event[0] for event in client.events] == ["lock", "edit", "unlock"]
+    assert client.events[0][1] == client.events[2][1] == ("running",)
+    assert client.events[1][2] == {"target": "running", "commit": False}
+
+    client = client_for(lock=_raiser(_rpc_error("lock-denied")))
+    with pytest.raises(RuntimeError, match="lock-denied"):
+        apply(client, diff)
+    assert client.events == []
+
+    client = client_for(edit=_raiser(_rpc_error("operation-failed")))
+    with pytest.raises(RuntimeError, match="operation-failed"):
+        apply(client, diff)
+    assert [event[0] for event in client.events] == ["lock", "unlock"]
+
+
+def test_apply_commits_even_when_auto_commit_is_false(tmp_path):
+    """`plan` is expected first, so `apply` commits by default; auto_commit
     must not be able to commit before validation."""
     out = _gen_netconf(INSTANCE_ID_YANG, "tid", tmp_path)
     session = _import(out, "session_manager")
     client = _plan_client(session, auto_commit=False)
     diff = session.InstanceDiff({"/tid:system/hostname": "r1"}, {}, {})
 
-    assert session.NetconfClient.reconcile(client, diff) is True
+    assert session.NetconfClient.apply(client, diff) is True
 
     names = [event[0] for event in client.events]
     assert names[:3] == ["lock", "discard_changes", "edit"]

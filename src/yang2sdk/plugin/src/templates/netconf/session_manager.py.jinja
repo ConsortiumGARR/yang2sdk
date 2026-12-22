@@ -461,8 +461,21 @@ class Removal:
     leaves: dict[str, Any] = field(default_factory=dict)
 
 
+def _shown(value: Any) -> str:
+    """A value as ``print(diff)`` writes it, always on one line."""
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_shown(item) for item in value) + "]"
+    text = "" if value is None else _lexical(value)
+    return repr(text) if len(text.splitlines()) > 1 else text
+
+
 class InstanceDiff(dict):
-    """``{"+": ..., "~": ..., "-": ...}`` with attribute aliases."""
+    """``{"+": ..., "~": ..., "-": ...}`` with attribute aliases.
+
+    ``print(diff)`` shows everything the edit creates, changes and deletes, one
+    line per leaf, a removed subtree included. Values are shown as they are,
+    secrets too.
+    """
 
     def __init__(
         self,
@@ -471,6 +484,23 @@ class InstanceDiff(dict):
         removed: dict[str, Removal],
     ) -> None:
         super().__init__({"+": added, "~": changed, "-": removed})
+
+    def __str__(self) -> str:
+        lines = [f"+ {path}: {_shown(value)}" for path, value in self.added.items()]
+        for path, (old, new) in self.changed.items():
+            order = " (order)" if _schema_path(path) in USER_ORDERED_LISTS else ""
+            lines.append(f"~ {path}{order}: {_shown(old)} → {_shown(new)}")
+        for removal in self.removed.values():
+            if removal.kind == "leaf":
+                value = removal.leaves.get(removal.path)
+                lines.append(f"- {removal.path}: {_shown(value)}")
+                continue
+            lines.append(f"- {removal.path}  ({removal.kind})")
+            lines.extend(
+                f"    - {path.removeprefix(removal.path + '/')}: {_shown(value)}"
+                for path, value in removal.leaves.items()
+            )
+        return "\n".join(lines) or "(no changes)"
 
     @property
     def added(self) -> dict[str, Any]:
@@ -528,7 +558,7 @@ def diff_instances(
     entries are in another order is a ``~`` keyed by the list, carrying the two
     orders as key predicates; new entries that only go last are plain ``+``.
     The order is the maps' iteration order, so do not sort them. ``-`` is
-    already collapsed: ``plan()`` and ``reconcile()`` need only the diff.
+    already collapsed: ``plan()`` and ``apply()`` need only the diff.
     """
     running, running_lists = _split_leaf_lists(running_map)
     intended, intended_lists = _split_leaf_lists(intended_map)
@@ -576,7 +606,13 @@ def diff_instances(
 
 @dataclass
 class PlanResult:
-    """Outcome of ``plan()``: the message, the device verdict, what ran."""
+    """Outcome of ``plan()``: the message, the device verdict, what ran.
+
+    ``xml`` is the exact ``<config>`` that ``apply()`` sends. ``ok`` is False
+    when the device rejected it, with its reasons in ``errors``, and None when
+    nothing could be checked. ``validated`` names the check that gave the
+    verdict.
+    """
 
     xml: str
     ok: bool | None
@@ -1148,7 +1184,7 @@ class NetconfClient:
     def diff_instances(running_map, intended_map) -> InstanceDiff:
         """Classify two ``model_dump_instances()`` maps into ``{+, ~, -}``.
 
-        The result is already collapsed, so ``plan()`` and ``reconcile()``
+        The result is already collapsed, so ``plan()`` and ``apply()``
         need only the diff: no running or intended map is required.
         """
         return diff_instances(running_map, intended_map)
@@ -1278,7 +1314,7 @@ class NetconfClient:
         # Datastores this session holds a <lock> on. RFC 6241 Sec 7.5 requires
         # the server to refuse a lock that is already held -- by ANY session,
         # including the requester -- so locking must be tracked here or a
-        # nested plan()/reconcile() inside `with NetconfClient(...)` would be
+        # nested plan()/apply() inside `with NetconfClient(...)` would be
         # denied by its own session's lock.
         self._held_locks: set[str] = set()
         self.auto_commit = auto_commit
@@ -1408,7 +1444,7 @@ class NetconfClient:
         that the device counts against its session limits; nothing released
         them before this existed except garbage collection.
 
-        The lock taken here is reused by `plan()` and `reconcile()` inside the
+        The lock taken here is reused by `plan()` and `apply()` inside the
         block: they neither re-lock (which the server would deny) nor release
         it early. It is released once, on exit.
         """
@@ -1772,17 +1808,27 @@ class NetconfClient:
             self.commit()
         return success
 
+    def _build_edit(self, diff) -> etree._Element:
+        """The ``<config>`` of a diff, in its final wire form."""
+        return bind_module_prefixes(
+            build_config(diff, self.module_namespaces), self.module_namespaces
+        )
+
     def plan(self, diff, *, target: str | None = None) -> PlanResult:
         """Build the surgical edit and dry-run it on the device.
 
-        The rendered intent is returned as ``PlanResult.xml``; print it if you
-        want to read it. Tier order: ``test-only`` when :validate:1.1 is
-        advertised (no write), else candidate staging + ``<validate>`` +
-        discard, else message only. A plan never applies to running and never
-        commits. The discard empties the whole candidate: edits this session
-        staged earlier under its own lock are dropped with the plan.
+        ``PlanResult.xml`` is what ``apply()`` would send; print it to read it.
+        A device that rejects the edit gives ``ok=False`` and its reasons in
+        ``errors``, so the message is never lost; failing to run the check at
+        all (transport error, lock denied) still raises.
+
+        Tier order: ``test-only`` when :validate:1.1 is advertised (no write),
+        else candidate staging + ``<validate>`` + discard, else message only. A
+        plan never applies to running and never commits. The discard empties
+        the whole candidate: edits this session staged earlier under its own
+        lock are dropped with the plan.
         """
-        config = build_config(diff, self.module_namespaces)
+        config = self._build_edit(diff)
         xml = etree.tostring(config, pretty_print=True, encoding="unicode")
         target = target or self.default_target
 
@@ -1796,13 +1842,20 @@ class NetconfClient:
                 )
             except RuntimeError as exc:
                 tag = getattr(exc, "rpc_error_tag", None)
-                if tag not in ("operation-not-supported", "invalid-value"):
+                if tag is None:
                     raise
-                log.warning(
-                    "Device rejected test-only (%s); falling back to candidate staging.",
-                    tag,
-                )
-                return self._plan_via_candidate(config, xml)
+                # Both tags may mean "no test-only here" rather than "bad edit";
+                # staging tells them apart when there is a candidate.
+                if tag in ("operation-not-supported", "invalid-value") and self.has_candidate:
+                    log.warning(
+                        "Device rejected test-only (%s); falling back to candidate staging.",
+                        tag,
+                    )
+                    return self._plan_via_candidate(config, xml)
+                if tag == "operation-not-supported":
+                    # Nothing was checked: no verdict on the edit.
+                    return PlanResult(xml=xml, ok=None, errors=[str(exc)], validated="none")
+                return PlanResult(xml=xml, ok=False, errors=[str(exc)], validated="syntax")
             return PlanResult(xml=xml, ok=ok, validated="syntax")
 
         if self.has_candidate:
@@ -1821,24 +1874,26 @@ class NetconfClient:
                 "for validation."
             )
         with self._scoped_lock("candidate", "stage a plan") as fresh_lock:
-            staged = False
+            self._start_clean_candidate(fresh_lock)
+            validated = "edit"
             try:
-                self._start_clean_candidate(fresh_lock)
-                staged = True
                 ok = self.edit(config, target="candidate", commit=False)
-                validated = "edit"
                 if ok and self.has_validate:
-                    ok = self.validate(source="candidate")
                     validated = "datastore"
+                    ok = self.validate(source="candidate")
                 return PlanResult(xml=xml, ok=ok, validated=validated)
+            except RuntimeError as exc:
+                # Only an <rpc-error> is a verdict on the edit.
+                if getattr(exc, "rpc_error_tag", None) is None:
+                    raise
+                return PlanResult(xml=xml, ok=False, errors=[str(exc)], validated=validated)
             finally:
-                if staged:
-                    try:
-                        self.discard_changes()
-                    except Exception:
-                        log.exception(
-                            "Failed to discard the staged plan; candidate may still hold it."
-                        )
+                try:
+                    self.discard_changes()
+                except Exception:
+                    log.exception(
+                        "Failed to discard the staged plan; candidate may still hold it."
+                    )
 
     def _start_clean_candidate(self, fresh_lock: bool) -> None:
         """Start from a clean candidate without reading any datastore.
@@ -1853,7 +1908,7 @@ class NetconfClient:
 
         Under a lock this session held before (``with client:``, ``lock()``)
         nothing is sent: whatever the candidate holds was staged by this
-        session and is the caller's. ``reconcile()`` commits it along with
+        session and is the caller's. ``apply()`` commits it along with
         the diff; ``plan()`` discards it with the staged plan.
         """
         if fresh_lock and not self.discard_changes():
@@ -1861,7 +1916,7 @@ class NetconfClient:
                 "could not discard the candidate's pending changes; refusing to stage on it."
             )
 
-    def reconcile(self, diff, *, target: str | None = None, commit: bool = True) -> bool:
+    def apply(self, diff, *, target: str | None = None, commit: bool = True) -> bool:
         """Apply the surgical edit and (by default) commit it.
 
         ``commit=True`` is the default even when ``auto_commit`` is False:
@@ -1870,12 +1925,17 @@ class NetconfClient:
 
         The commit applies the whole candidate: edits this session staged
         earlier under its own lock are committed with the diff.
+
+        Any other target is written directly, under its lock (RFC 6241
+        Sec 7.5, 8.5.1); a denied lock raises before anything is sent. The
+        server checks the constraints at the end of that ``<edit-config>``
+        (RFC 7950 Sec 8.3.3), so no separate ``<validate>`` is needed.
         """
-        config = build_config(diff, self.module_namespaces)
+        config = self._build_edit(diff)
         target = target or self.default_target
 
         if target == "candidate" and self.has_candidate:
-            with self._scoped_lock("candidate", "reconcile") as fresh_lock:
+            with self._scoped_lock("candidate", "apply a diff") as fresh_lock:
                 staged = False
                 try:
                     self._start_clean_candidate(fresh_lock)
@@ -1895,11 +1955,12 @@ class NetconfClient:
                             self.discard_changes()
                         except Exception:
                             log.exception(
-                                "Failed to discard the failed reconcile; candidate may still hold it."
+                                "Failed to discard the failed edit; candidate may still hold it."
                             )
                     raise
 
-        return self.edit(config, target=target, commit=False)
+        with self._scoped_lock(target, "apply a diff"):
+            return self.edit(config, target=target, commit=False)
 
     def commit(self) -> bool:
         if not self.has_candidate:

@@ -123,7 +123,7 @@ The inverse is `Model.model_validate_instances(instance_path, mapping)` / `model
 
 This API is NETCONF-only, like `instance_identifier()`: RESTCONF addresses nodes by a resource URI (RFC 8040 §3.5.3), not an instance-identifier.
 
-## Diff, plan and reconcile
+## Diff, plan and apply
 
 The comparison primitive extends to a surgical write pipeline. `client.data.retrieve()` fetches every compiled top-level node in one RPC, using a multi-root subtree filter that names only compiled roots — so the aggregate model never sees a module this client was not compiled for.
 
@@ -135,18 +135,19 @@ intended = Model.model_validate_instances(root, intended_map)  # offline schema 
 intended_map = intended.model_dump_instances(root, content="config")
 
 diff = client.diff_instances(running_map, intended_map)  # {+, ~, -}
+print(diff)  # every leaf created, changed or deleted
 result = client.plan(diff)  # build + dry run, no output
 print(result.xml)  # ...the rendered <config> is yours to print (or not)
-client.reconcile(diff)  # apply + commit
+client.apply(diff)  # send + commit
 ```
 
 `fields=["ne:ne/shelf", "system:system/hostname"]` restricts the retrieve to those schema paths (grouped by root into one filter); on a node navigator the same argument is relative, `client.data.ne_ne.retrieve(fields=["shelf"])`. A field resolves by Python name or YANG name, and an unknown one raises instead of silently selecting nothing.
 
-`diff_instances()` returns `{"+": {path: value}, "~": {path: (running, intended)}, "-": {path: Removal}}`. Leaf-lists are compared as sequences: any difference (reorder, add, remove) is one `~` keyed by the leaf-list node, carrying `(running_sequence, intended_sequence)`. `-` is already collapsed to the highest wholly-removed node, and `Removal.kind` is `leaf`, `container` or `list-entry`, so the plan's granularity is visible before it is built. Collapsing in `diff_instances()` (which has both maps) is what lets `plan()` and `reconcile()` take the diff alone.
+`diff_instances()` returns `{"+": {path: value}, "~": {path: (running, intended)}, "-": {path: Removal}}`. A leaf-list that differs is one `~` keyed by the leaf-list node, carrying `(running_values, intended_values)`. Order is a difference only with `ordered-by user` (RFC 7950 §7.7.7): a list in another order is a `~` keyed by the list, and the edit moves its entries with `yang:insert`. `-` is already collapsed to the highest wholly-removed node, and `Removal.kind` is `leaf`, `container` or `list-entry`, so the plan's granularity is visible before it is built. Collapsing in `diff_instances()` (which has both maps) is what lets `plan()` and `apply()` take the diff alone.
 
-`plan()` builds one `<config>` — merge for `+`/`~`, `nc:operation="remove"` for `-`, remove-then-merge for a leaf-list — and dry-runs it, returning it as `PlanResult.xml` instead of printing it. The tiers are: `test-only` when the device advertises `:validate:1.1` (RFC 6241 §7.2 permits `<test-option>` only with 1.1; §8.6.4.1 adds `test-only`), otherwise candidate staging + `<validate>` + `<discard-changes>`, otherwise message-only with `ok=None`. A plan never applies to running and never commits, even with `auto_commit=True`. `PlanResult.validated` reports which check ran (`syntax`, `edit`, `datastore` or `none`). The candidate tier locks first, refuses a candidate that already differs from running (so `discard-changes` cannot destroy another session's work), and discards only after staging.
+`plan()` builds one `<config>` — merge for `+`/`~`, `nc:operation="remove"` for `-`, one `remove` or merge per leaf-list value that goes or comes — and dry-runs it, returning it as `PlanResult.xml` instead of printing it. The tiers are: `test-only` when the device advertises `:validate:1.1` (RFC 6241 §7.2 permits `<test-option>` only with 1.1; §8.6.4.1 adds `test-only`), otherwise candidate staging + `<validate>` + `<discard-changes>`, otherwise message-only with `ok=None`. A plan never applies to running and never commits, even with `auto_commit=True`. `PlanResult.validated` reports which check ran (`syntax`, `edit`, `datastore` or `none`). The candidate tier stages under the candidate lock and discards afterwards. A rejected edit gives `ok=False` with the device's reasons in `errors`; a denied lock or a transport error raises.
 
-`reconcile()` sends the same bytes and commits by default on a candidate, even when `auto_commit=False` — `plan()` is expected first. It passes `commit=False` to `edit()`, then validates and commits itself, so `auto_commit` can never commit before validation.
+`apply()` sends the same XML and commits by default on a candidate, even when `auto_commit=False` — `plan()` is expected first. It passes `commit=False` to `edit()`, then validates and commits itself, so `auto_commit` can never commit before validation. Without a candidate it writes `running` directly, under its lock.
 
 The intended map must cover the same scope as the retrieve. If `fields` selects one subtree but the intended map covers the whole config, every unretrieved sibling looks like `+`; filter both maps to the same roots before diffing.
 

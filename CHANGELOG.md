@@ -17,6 +17,8 @@ documented — a date-versioned scheme carries no compatibility promise.
   `.github/workflows/docs.yaml`, and the package metadata now carries the URL
   as `Documentation`. Zensical is pinned in a new `docs` dependency group, so
   it is never installed with the package.
+- **`print(diff)` is readable.** `InstanceDiff` prints one `+`, `~` or `-` line
+  per leaf; a removed container or list entry lists every leaf it deletes.
 
 ### Changed
 
@@ -29,9 +31,22 @@ documented — a date-versioned scheme carries no compatibility promise.
   removes and re-adds the values it keeps. The order is the maps' iteration
   order: maps saved with `model_dump_instances_json()` need `sort_keys=False`.
 
+- **Breaking: NETCONF `reconcile()` is now `apply()`.** It never read the device
+  back or converged it; it applies a diff. There is no alias: rename the call
+  when you regenerate a client.
+- **NETCONF `apply()` locks `running` on a device without `:candidate`**
+  (RFC 6241 §7.5, §8.5.1). It used to write unlocked; a denied lock now raises
+  before anything is sent. Not yet exercised on a device.
+- **NETCONF `plan()` returns a rejection instead of raising it.** The result has
+  `ok=False`, the device's reasons in `errors` (always empty before) and the
+  XML, which used to be lost. A denied lock or a transport error still raises.
+
 ### Fixed
 
-- **NETCONF `reconcile()` sent every list key twice.** `model_dump_instances()`
+- **NETCONF `PlanResult.xml` was not always what was sent.** It was rendered
+  before identityref and instance-identifier values got their wire form and
+  prefixes. Pinned by `tests/test_matrix.py::test_plan_xml_is_what_apply_sends`.
+- **NETCONF `apply()` (was `reconcile()`) sent every list key twice.** `model_dump_instances()`
   emits the key leaf beside its predicate, and `build_config()` rendered both,
   so a new list entry went out as `<port><name>1</name><name>1</name>…`,
   which is not a valid instance of a leaf. The key is now sent once, from the

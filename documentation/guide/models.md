@@ -143,7 +143,7 @@ false` nodes are never generated at all.
 | `Model.from_xml(xml, module_namespaces=None)` / `from_xml_tree(element, ...)` | parse a reply. Only the model classes the payload actually reaches are built, which keeps the first read fast on large trees |
 | `model.to_xml_payload()` | XML for an edit: set fields only, `config false` subtrees stripped, unused namespace declarations pruned |
 | `model.nc_operation` | the `nc:operation` attribute the navigators set (`merge`, `replace`, `create`, `delete`) |
-| `model.model_dump_instances(path)` / `Model.model_validate_instances(path, map)` | flatten to and from `{instance-identifier: value}`; see [NETCONF transactions](netconf-transactions.md#instance-maps-diff-plan-reconcile) |
+| `model.model_dump_instances(path)` / `Model.model_validate_instances(path, map)` | flatten to and from `{instance-identifier: value}`; see [NETCONF transactions](netconf-transactions.md#instance-maps-diff-plan-apply) |
 
 ```python
 >>> Name(host_name="leaf1", domain_name="lab.example").to_xml_payload()

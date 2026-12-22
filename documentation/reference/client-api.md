@@ -45,13 +45,14 @@ NetconfClient(
 | `rpc(rpc_xml)` | → reply element | |
 | `diff_instances(running, intended)` | static → `InstanceDiff` | |
 | `plan(diff, target=None)` | → `PlanResult(xml, ok, errors, validated)` | dry run |
-| `reconcile(diff, target=None, commit=True)` | → `bool` | apply |
+| `apply(diff, target=None, commit=True)` | → `bool` | sends the diff and commits it |
 | `close()`, `with …:` | | context manager locks, discards on error, unlocks |
 
 Module-level helpers in `<pkg>.session_manager`: `diff_instances`,
 `build_config`, `validate_depth`, `instance_identifier_to_xml`,
 `instance_identifier_to_json`, `split_instance_path`, `parse_instance_path`,
-and the `MODULE_NAMESPACES` map.
+and the `MODULE_NAMESPACES` map. `USER_ORDERED_LISTS` and
+`USER_ORDERED_LEAF_LISTS` name the `ordered-by user` nodes.
 
 ## `RestconfClient`
 

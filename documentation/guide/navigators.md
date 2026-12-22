@@ -216,7 +216,7 @@ instead. The NETCONF `Data` root has no write methods at all.
     A node is module-qualified when its module differs from its parent's
     (here `name` is augmented in by `srl_nokia-system-name`). These strings are
     the keys of `model_dump_instances()`; see
-    [NETCONF transactions](netconf-transactions.md#instance-maps-diff-plan-reconcile).
+    [NETCONF transactions](netconf-transactions.md#instance-maps-diff-plan-apply).
     A list collection or an RPC navigator has no instance-identifier and
     raises `ValueError`.
 
