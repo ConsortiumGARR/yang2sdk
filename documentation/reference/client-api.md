@@ -52,7 +52,8 @@ Module-level helpers in `<pkg>.session_manager`: `diff_instances`,
 `build_config`, `validate_depth`, `instance_identifier_to_xml`,
 `instance_identifier_to_json`, `split_instance_path`, `parse_instance_path`,
 and the `MODULE_NAMESPACES` map. `USER_ORDERED_LISTS` and
-`USER_ORDERED_LEAF_LISTS` name the `ordered-by user` nodes.
+`USER_ORDERED_LEAF_LISTS` name the `ordered-by user` nodes, and
+`PRESENCE_CONTAINERS` the containers whose existence is configuration.
 
 ## `RestconfClient`
 

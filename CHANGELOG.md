@@ -18,7 +18,7 @@ documented — a date-versioned scheme carries no compatibility promise.
   as `Documentation`. Zensical is pinned in a new `docs` dependency group, so
   it is never installed with the package.
 - **`print(diff)` is readable.** `InstanceDiff` prints one `+`, `~` or `-` line
-  per leaf; a removed container or list entry lists every leaf it deletes.
+  per leaf; a node that is removed whole lists the leaves the diff knew of.
 
 ### Changed
 
@@ -43,6 +43,15 @@ documented — a date-versioned scheme carries no compatibility promise.
 
 ### Fixed
 
+- **NETCONF diffs could remove a container nobody asked to remove.** When the
+  last mapped leaf of a container went, the whole container was removed, up to
+  the top-level node: with a map of `/ne:ne/ne-location` alone, dropping that
+  leaf sent `operation="remove"` on `/ne:ne`. Only list entries and `presence`
+  containers are now removed as nodes (RFC 7950 §7.5.1, §7.8.2); the leaves of
+  any other container are removed one by one, which leaves the same
+  configuration when the maps are complete. Pinned by
+  `::test_a_removal_never_reaches_what_the_maps_do_not_cover` and
+  `::test_presence_containers_and_list_entries_are_removed_whole`.
 - **NETCONF `PlanResult.xml` was not always what was sent.** It was rendered
   before identityref and instance-identifier values got their wire form and
   prefixes. Pinned by `tests/test_matrix.py::test_plan_xml_is_what_apply_sends`.

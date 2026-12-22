@@ -63,6 +63,10 @@ _MISSING = object()
 USER_ORDERED_LISTS: frozenset[tuple[tuple[str, str], ...]] = {{ user_ordered_lists_literal }}
 USER_ORDERED_LEAF_LISTS: frozenset[tuple[tuple[str, str], ...]] = {{ user_ordered_leaf_lists_literal }}
 
+#: Data path of every ``presence`` container: its existence is configuration
+#: (RFC 7950 Sec 7.5.1). Any other container stands for its content only.
+PRESENCE_CONTAINERS: frozenset[tuple[tuple[str, str], ...]] = {{ presence_containers_literal }}
+
 
 def split_instance_path(path: str) -> list[str]:
     """Split on ``/`` outside RFC 7950 Sec 14 quoted strings.
@@ -449,11 +453,12 @@ def _split_leaf_lists(
 
 @dataclass(frozen=True)
 class Removal:
-    """One collapsed ``-`` entry.
+    """One ``-`` entry.
 
-    ``kind`` is ``"leaf"``, ``"container"`` or ``"list-entry"``, so a caller
-    can tell before planning whether one leaf or a whole subtree will be
-    deleted. ``leaves`` keeps the leaf-level ``-`` lines for display.
+    ``kind`` is ``"leaf"``, ``"list-entry"`` or ``"container"`` (one with
+    ``presence``), so a caller can tell before planning whether one leaf or a
+    whole subtree will be deleted. ``leaves`` lists what the running map held
+    there; the device deletes the whole node, unmapped content included.
     """
 
     path: str
@@ -488,6 +493,9 @@ class InstanceDiff(dict):
     def __str__(self) -> str:
         lines = [f"+ {path}: {_shown(value)}" for path, value in self.added.items()]
         for path, (old, new) in self.changed.items():
+            if isinstance(new, (list, tuple)) and not new:
+                lines.append(f"- {path}: {_shown(old)}")
+                continue
             order = " (order)" if _schema_path(path) in USER_ORDERED_LISTS else ""
             lines.append(f"~ {path}{order}: {_shown(old)} → {_shown(new)}")
         for removal in self.removed.values():
@@ -495,7 +503,10 @@ class InstanceDiff(dict):
                 value = removal.leaves.get(removal.path)
                 lines.append(f"- {removal.path}: {_shown(value)}")
                 continue
-            lines.append(f"- {removal.path}  ({removal.kind})")
+            lines.append(
+                f"- {removal.path}  ({removal.kind}, removed whole, "
+                "including anything not listed)"
+            )
             lines.extend(
                 f"    - {path.removeprefix(removal.path + '/')}: {_shown(value)}"
                 for path, value in removal.leaves.items()
@@ -515,36 +526,24 @@ class InstanceDiff(dict):
         return self["-"]
 
 
-def _collapse_removals(
-    removed: Mapping[str, Any], intended: Iterable[str]
-) -> dict[str, Removal]:
-    """Collapse leaf-level removals to the highest wholly-removed node.
+def _node_removed_whole(path: str, kept: set[str]) -> tuple[str, str] | None:
+    """The node to delete as a whole for ``path`` to go, as ``(node, kind)``.
 
-    A key leaf cannot be deleted (RFC 7950 Sec 7.8.2), and deleting a
-    container that still has an intended child would delete that child. So
-    walk up while the parent has no intended descendant, and remove there.
-
-    A key leaf that does not collapse belongs to an entry that stays: the
-    intent only left it out, since the predicates carry it. It is no removal.
+    A list entry goes as a whole, because its keys cannot be deleted alone
+    (RFC 7950 Sec 7.8.2), and so does a ``presence`` container, whose existence
+    is configuration in itself (Sec 7.5.1). The outermost one that is not in
+    ``kept`` is returned. None means that ``path`` goes on its own: any other
+    container is only its content, so emptied is the same as absent. Removing
+    it would also take away, unseen, whatever the maps do not cover.
     """
-    kept = {node for path in intended for node in _lineage(path)}
-    groups: dict[str, dict[str, Any]] = {}
-    for path, value in removed.items():
-        ancestor = next((node for node in _lineage(path) if node not in kept), path)
-        if ancestor == path and _is_key_leaf(path):
+    for node in _lineage(path):
+        if node in kept:
             continue
-        groups.setdefault(ancestor, {})[path] = value
-
-    collapsed: dict[str, Removal] = {}
-    for ancestor, leaves in groups.items():
-        if ancestor in leaves:
-            kind = "leaf"
-        elif "[" in split_instance_path(ancestor)[-1]:
-            kind = "list-entry"
-        else:
-            kind = "container"
-        collapsed[ancestor] = Removal(path=ancestor, kind=kind, leaves=leaves)
-    return collapsed
+        if "[" in split_instance_path(node)[-1]:
+            return node, "list-entry"
+        if _schema_path(node) in PRESENCE_CONTAINERS:
+            return node, "container"
+    return None
 
 
 def diff_instances(
@@ -585,21 +584,27 @@ def diff_instances(
             added[path] = value
         elif running[path] != value:
             changed[path] = (running[path], value)
-    removed = _collapse_removals(
-        {path: value for path, value in running.items() if path not in intended},
-        intended_map,
-    )
 
-    # A leaf-list inside a removed node goes with it: list its entries among
-    # what the removal deletes, not as a change of its own.
-    for node, entries in running_lists.items():
-        if node in intended_lists:
+    kept = {node for path in intended_map for node in _lineage(path)}
+    removed: dict[str, Removal] = {}
+    for path, value in running.items():
+        if path in intended:
             continue
-        for ancestor in _lineage(node):
-            if ancestor in removed:
-                removed[ancestor].leaves.update(entries)
-                del changed[node]
-                break
+        whole = _node_removed_whole(path, kept)
+        if whole is None and _is_key_leaf(path):
+            # The entry stays: the intent only left its key out, since the
+            # predicates carry it.
+            continue
+        node, kind = whole or (path, "leaf")
+        removed.setdefault(node, Removal(node, kind)).leaves[path] = value
+    for leaf_list, entries in running_lists.items():
+        if leaf_list in intended_lists:
+            continue
+        whole = _node_removed_whole(leaf_list, kept)
+        if whole is not None:
+            # It goes with that node, so it is not a change of its own.
+            removed.setdefault(whole[0], Removal(*whole)).leaves.update(entries)
+            del changed[leaf_list]
 
     return InstanceDiff(added, changed, removed)
 

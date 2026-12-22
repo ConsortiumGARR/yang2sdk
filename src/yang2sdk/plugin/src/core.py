@@ -611,12 +611,14 @@ class Yang2Netconf(plugin.PyangPlugin):
         merged_module_namespaces: dict[str, str] = {}
         # Data paths the model-free plan builder needs, merged across the roots:
         # the instance-identifier leaves, whose values it writes in the XML form
-        # (RFC 7950 Sec 9.13.2), and the `ordered-by user` nodes, whose entry
-        # order it compares and restores (Sec 7.7.7).
+        # (RFC 7950 Sec 9.13.2), the `ordered-by user` nodes, whose entry order
+        # it compares and restores (Sec 7.7.7), and the `presence` containers,
+        # which it removes as nodes (Sec 7.5.1).
         wire_nodes: dict[str, set[tuple[tuple[str, str], ...]]] = {
             "instance_identifier_nodes": set(),
             "user_ordered_lists": set(),
             "user_ordered_leaf_lists": set(),
+            "presence_containers": set(),
         }
         for ir_module in ir_modules:
             merged_module_namespaces.update(getattr(ir_module, "module_namespaces", {}))

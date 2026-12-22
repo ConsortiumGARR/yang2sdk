@@ -2246,10 +2246,9 @@ def test_model_validate_instances_rebuilds_the_model_from_the_map(tmp_path):
 def test_diff_instances_classifies_and_collapses(tmp_path):
     """`diff_instances` is the plan's input: leaf-level buckets, collapsed `-`.
 
-    A leaf removal stays a leaf when an unchanged sibling survives; a whole
-    list entry or container collapses to that node, so `plan()` can emit one
-    `remove` at the right granularity without needing the running/intended
-    maps again.
+    A leaf removal stays a leaf; a whole list entry collapses to that node, so
+    `plan()` can emit one `remove` at the right granularity without needing the
+    running/intended maps again.
     """
     out = _gen_netconf(INSTANCE_ID_YANG, "tid", tmp_path)
     session = _import(out, "session_manager")
@@ -2281,10 +2280,9 @@ def test_diff_instances_classifies_and_collapses(tmp_path):
     assert "/tid:system/dns" not in diff["~"]
     assert set(diff["-"]) == {
         "/tid:system/user[name='bob']",
-        "/tid:system/user[name='alice']/tidadd:prefs",
+        "/tid:system/user[name='alice']/tidadd:prefs/addr[ip='10.0.0.1']",
     }
     assert diff["-"]["/tid:system/user[name='bob']"].kind == "list-entry"
-    assert diff["-"]["/tid:system/user[name='alice']/tidadd:prefs"].kind == "container"
     assert "/tid:system/level" not in diff["-"]
 
     # An unchanged sibling blocks the collapse: only the leaf is deleted.
@@ -2434,6 +2432,111 @@ def test_diff_instances_never_removes_the_key_of_a_kept_entry(tmp_path):
             session.InstanceDiff({}, {}, {removal.path: removal}),
             session.MODULE_NAMESPACES,
         )
+
+
+PRESENCE_YANG = """module tpr {
+  yang-version 1.1;
+  prefix p;
+  namespace "urn:test:tpr";
+  revision 2026-01-01;
+
+  container ne {
+    leaf name { type string; }
+    leaf location { type string; }
+    container box {
+      leaf x { type string; }
+      leaf-list l { type string; }
+      container deep { leaf z { type string; } }
+    }
+    list slot {
+      key "id";
+      leaf id { type string; }
+      container card {
+        presence "installed";
+        leaf mode { type string; }
+        leaf-list tag { type string; }
+        container opt { leaf o { type string; } }
+      }
+    }
+    container state { config false; presence "s"; leaf up { type string; } }
+  }
+}
+"""
+
+
+def test_a_removal_never_reaches_what_the_maps_do_not_cover(tmp_path):
+    """RFC 7950 Sec 7.5.1: a container without `presence` is only its content.
+
+    Regression: a map holding one leaf of `ne`, minus that leaf, came out as
+    the removal of the whole `ne` container, i.e. of the device's entire
+    configuration under it.
+    """
+    out = _gen_netconf(PRESENCE_YANG, "tpr", tmp_path)
+    session = _import(out, "session_manager")
+
+    diff = session.diff_instances({"/tpr:ne/location": "lab"}, {})
+    assert {path: r.kind for path, r in diff["-"].items()} == {
+        "/tpr:ne/location": "leaf"
+    }
+    ne = session.build_config(diff, session.MODULE_NAMESPACES)[0]
+    operation = "{urn:ietf:params:xml:ns:netconf:base:1.0}operation"
+    assert ne.get(operation) is None
+    assert [leaf.get(operation) for leaf in ne] == ["remove"]
+
+    # An emptied container: each leaf and leaf-list goes, the container is
+    # never named.
+    diff = session.diff_instances(
+        {
+            "/tpr:ne/box/x": "1",
+            "/tpr:ne/box/l[.='a']": "a",
+            "/tpr:ne/box/deep/z": "2",
+        },
+        {},
+    )
+    assert set(diff["-"]) == {"/tpr:ne/box/x", "/tpr:ne/box/deep/z"}
+    assert diff["~"] == {"/tpr:ne/box/l": (["a"], [])}
+
+
+def test_presence_containers_and_list_entries_are_removed_whole(tmp_path):
+    out = _gen_netconf(PRESENCE_YANG, "tpr", tmp_path)
+    session = _import(out, "session_manager")
+    ns = "urn:test:tpr"
+    # `state` is config false: it is never edited.
+    assert session.PRESENCE_CONTAINERS == {((ns, "ne"), (ns, "slot"), (ns, "card"))}
+
+    slot = "/tpr:ne/slot[id='1/1']"
+    running = {
+        f"{slot}/id": "1/1",
+        f"{slot}/card/mode": "a",
+        f"{slot}/card/opt/o": "b",
+    }
+    diff = session.diff_instances(running, {f"{slot}/id": "1/1"})
+    assert {path: r.kind for path, r in diff["-"].items()} == {
+        f"{slot}/card": "container"
+    }
+    assert set(diff["-"][f"{slot}/card"].leaves) == {
+        f"{slot}/card/mode",
+        f"{slot}/card/opt/o",
+    }
+
+    # Also when the maps know it by a leaf-list alone.
+    tag = f"{slot}/card/tag[.='t']"
+    diff = session.diff_instances(
+        {f"{slot}/id": "1/1", tag: "t"}, {f"{slot}/id": "1/1"}
+    )
+    assert diff["~"] == {}
+    assert diff["-"][f"{slot}/card"].leaves == {tag: "t"}
+
+    # The outermost removable node wins.
+    diff = session.diff_instances(running, {})
+    assert {path: r.kind for path, r in diff["-"].items()} == {slot: "list-entry"}
+    assert diff["-"][slot].leaves == running
+
+    # Something intended inside keeps the presence container.
+    diff = session.diff_instances(
+        running, {f"{slot}/id": "1/1", f"{slot}/card/mode": "a"}
+    )
+    assert list(diff["-"]) == [f"{slot}/card/opt/o"]
 
 
 def test_diff_and_edit_accept_a_slash_inside_a_predicate(tmp_path):
@@ -2849,6 +2952,7 @@ def test_print_diff_shows_every_leaf_created_changed_and_deleted(tmp_path):
         {
             f"{rule}/action": ("deny", "permit\nlog"),
             "/tuo:top/tag": (["x"], ["x", "y"]),
+            "/tuo:top/cipher": (["aes", "des"], []),
             "/tuo:top/rule": (["[name='a']", "[name='b']"], ["[name='b']"]),
         },
         {
@@ -2860,12 +2964,14 @@ def test_print_diff_shows_every_leaf_created_changed_and_deleted(tmp_path):
             ),
         },
     )
+    whole = "removed whole, including anything not listed"
     assert str(diff).splitlines() == [
         "+ /tuo:top/port[id='2']/id: 2",
         f"~ {rule}/action: deny → 'permit\\nlog'",
         "~ /tuo:top/tag: [x] → [x, y]",
+        "- /tuo:top/cipher: [aes, des]",
         "~ /tuo:top/rule (order): [[name='a'], [name='b']] → [[name='b']]",
-        f"- {rule}/hop[id='1']  (list-entry)",
+        f"- {rule}/hop[id='1']  (list-entry, {whole})",
         "    - id: 1",
         "- /tuo:top/flag: true",
     ]

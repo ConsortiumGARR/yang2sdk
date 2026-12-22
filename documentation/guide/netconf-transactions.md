@@ -92,19 +92,20 @@ validation. `…_json` variants exist for both.
 The result has three parts. `"+"` / `.added` holds new paths with values.
 `"~"` / `.changed` holds paths whose value changed, as `(old, new)`; a
 leaf-list is one entry carrying its old and new values. `"-"` /
-`.removed` holds removals, collapsed to the **highest wholly-removed node**:
-when every leaf of a container or list entry is gone, you get one removal of
-`kind="container"` or `"list-entry"` instead of one per leaf. Key leaves are
-never removed on their own.
+`.removed` holds removals. Each leaf is removed on its own, except in two cases
+where the node goes as a whole: a list entry (`kind="list-entry"`), because its
+keys cannot be deleted alone, and a container with a `presence` statement
+(`kind="container"`), because its existence is configuration (RFC 7950 §7.5.1).
 
-`print(d)` shows all of it, one line per leaf. A removed container or list
-entry lists every leaf it deletes:
+`print(d)` shows all of it, one line per leaf:
 
 ```text
 + /demo:top/port[name='2']/mode: x
 ~ /demo:top/port[name='1']/mode: x → y
-- /demo:top/port[name='1']/och  (container)
-    - power: 0.00
+- /demo:top/location: lab
+- /demo:top/port[name='3']  (list-entry, removed whole, including anything not listed)
+    - name: 3
+    - mode: x
 ```
 
 Values are printed as they are, passwords included.
@@ -114,11 +115,9 @@ Values are printed as they are, passwords included.
     including nodes the device created by itself. If you manage only part of
     the configuration, restrict **both** maps to that part first.
 
-    Restricted maps make removals dangerous. The diff cannot see what you left
-    out, so when the last mapped leaf of a container goes, it removes the
-    **whole container**, unmapped nodes included, up to the top-level node.
-    Always read `d.removed` before applying. To delete a single leaf, build the
-    removal yourself: `InstanceDiff({}, {}, {path: Removal(path, "leaf")})`.
+    A list entry or `presence` container that goes is deleted with everything
+    the device holds in it, also what your maps left out. Check `d.removed`
+    before applying.
 
 Order is a change only for `ordered-by user` nodes (RFC 7950 §7.7.7). A
 reordered list appears as `~ <list path> (order)`, and the edit moves its

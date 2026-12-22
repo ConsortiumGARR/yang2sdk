@@ -261,6 +261,10 @@ class IRModule:
     user_ordered_leaf_lists: set[tuple[tuple[str, str], ...]] = field(
         default_factory=set
     )
+    #: Data path of every config container with a ``presence`` statement: its
+    #: existence is configuration (RFC 7950 Sec 7.5.1), so the diff removes it
+    #: as a node. Any other container is only its content.
+    presence_containers: set[tuple[tuple[str, str], ...]] = field(default_factory=set)
     models: list[IRModel] = field(default_factory=list)
     enums: list[IREnum] = field(default_factory=list)
     nav_nodes: list[IRNavNode] = field(default_factory=list)
@@ -426,9 +430,10 @@ class IRBuilder:
     def _collect_wire_nodes(self, stmt, path: tuple = ()) -> None:
         """Record the data paths the model-free plan builder has to know.
 
-        Those are the instance-identifier leaves and the ``ordered-by user``
-        lists and leaf-lists under ``stmt``. The statement is ignored on state
-        data (RFC 7950 Sec 7.7.7), so ``config false`` nodes are left out.
+        Those are the instance-identifier leaves, the ``presence`` containers
+        and the ``ordered-by user`` lists and leaf-lists under ``stmt``. The
+        last two matter to configuration edits only (``ordered-by`` is ignored
+        on state data, RFC 7950 Sec 7.7.7), so ``config false`` is left out.
 
         Walks pyang's expanded tree (``i_children``), where a ``uses`` is
         already replaced by the grouping's nodes and an augment's nodes hang
@@ -441,16 +446,15 @@ class IRBuilder:
                 self._collect_wire_nodes(child, path)
                 continue
             child_path = (*path, (self._get_module_namespace(child), child.arg))
-            ordered_by = child.search_one("ordered-by")
-            if (
-                ordered_by is not None
-                and ordered_by.arg == "user"
-                and getattr(child, "i_config", None) is not False
-            ):
-                if child.keyword == "list":
-                    self.ir.user_ordered_lists.add(child_path)
-                else:
-                    self.ir.user_ordered_leaf_lists.add(child_path)
+            if getattr(child, "i_config", None) is not False:
+                ordered_by = child.search_one("ordered-by")
+                if ordered_by is not None and ordered_by.arg == "user":
+                    if child.keyword == "list":
+                        self.ir.user_ordered_lists.add(child_path)
+                    else:
+                        self.ir.user_ordered_leaf_lists.add(child_path)
+                if child.keyword == "container" and child.search_one("presence"):
+                    self.ir.presence_containers.add(child_path)
             if child.keyword in ("leaf", "leaf-list"):
                 if self._get_leaf_type(child)[1].get("_instance_identifier"):
                     self.ir.instance_identifier_nodes.add(child_path)
