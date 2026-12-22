@@ -88,7 +88,7 @@ dev = [
 # `uv sync --locked --only-group docs`, so a Zensical release cannot change
 # the published site without a commit. Never part of the wheel.
 docs = [
-    "zensical==0.1.6",
+    "zensical==0.1.7",
 ]
 
 [tool.pytest.ini_options]
