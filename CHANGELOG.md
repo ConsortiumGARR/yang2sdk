@@ -36,7 +36,8 @@ documented — a date-versioned scheme carries no compatibility promise.
   when you regenerate a client.
 - **NETCONF `apply()` locks `running` on a device without `:candidate`**
   (RFC 6241 §7.5, §8.5.1). It used to write unlocked; a denied lock now raises
-  before anything is sent. Not yet exercised on a device.
+  before anything is sent.
+  Exercised on a lab Groove G30 (lock, dry run, add and remove one leaf).
 - **NETCONF `plan()` returns a rejection instead of raising it.** The result has
   `ok=False`, the device's reasons in `errors` (always empty before) and the
   XML, which used to be lost. A denied lock or a transport error still raises.
