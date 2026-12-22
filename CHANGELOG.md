@@ -37,7 +37,8 @@ documented — a date-versioned scheme carries no compatibility promise.
 - **NETCONF `apply()` locks `running` on a device without `:candidate`**
   (RFC 6241 §7.5, §8.5.1). It used to write unlocked; a denied lock now raises
   before anything is sent.
-  Exercised on a lab Groove G30 (lock, dry run, add and remove one leaf).
+  Exercised on a lab Groove G30 (lock, dry run, add and remove one leaf); the
+  candidate path (edit, validate, commit) on a lab GX G42.
 - **NETCONF `plan()` returns a rejection instead of raising it.** The result has
   `ok=False`, the device's reasons in `errors` (always empty before) and the
   XML, which used to be lost. A denied lock or a transport error still raises.
@@ -46,8 +47,8 @@ documented — a date-versioned scheme carries no compatibility promise.
 
 - **NETCONF diffs could remove a container nobody asked to remove.** When the
   last mapped leaf of a container went, the whole container was removed, up to
-  the top-level node: with a map of `/ne:ne/ne-location` alone, dropping that
-  leaf sent `operation="remove"` on `/ne:ne`. Only list entries and `presence`
+  the top-level node: with a map of `/demo:top/location` alone, dropping that
+  leaf sent `operation="remove"` on `/demo:top`. Only list entries and `presence`
   containers are now removed as nodes (RFC 7950 §7.5.1, §7.8.2); the leaves of
   any other container are removed one by one, which leaves the same
   configuration when the maps are complete. Pinned by
