@@ -2438,6 +2438,47 @@ def test_diff_instances_never_removes_the_key_of_a_kept_entry(tmp_path):
         )
 
 
+def test_diff_and_edit_accept_a_slash_inside_a_predicate(tmp_path):
+    """A quoted predicate value may hold `/` (RFC 7950 Sec 14).
+
+    The diff split paths on every `/`, so removing the only entry of a list
+    keyed `ethernet-1/1` collapsed to a truncated path, and a leaf-list value
+    such as `10.0.0.0/8` was taken for a leaf: both failed to render.
+    """
+    from lxml import etree  # ty: ignore[missing-module-member] - lxml ships no stubs
+
+    out = _gen_netconf(INSTANCE_ID_YANG, "tid", tmp_path)
+    session = _import(out, "session_manager")
+
+    entry = "/tid:system/user[name='ethernet-1/1']"
+    running = {
+        "/tid:system/hostname": "r1",
+        f"{entry}/name": "ethernet-1/1",
+        f"{entry}/enabled": True,
+        f"{entry}/role[.='a/b']": "a/b",
+    }
+    intended = {
+        "/tid:system/hostname": "r1",
+        "/tid:system/dns[.='10.0.0.0/8']": "10.0.0.0/8",
+    }
+    diff = session.diff_instances(running, intended)
+
+    assert diff["+"] == {}
+    assert diff["~"] == {"/tid:system/dns": ([], ["10.0.0.0/8"])}
+    assert list(diff["-"]) == [entry]
+    assert diff["-"][entry].kind == "list-entry"
+    # The leaf-list of a removed entry is listed with it, not as a `~`.
+    assert set(diff["-"][entry].leaves) == set(running) - {"/tid:system/hostname"}
+
+    system = session.build_config(diff, session.MODULE_NAMESPACES)[0]
+    dns, user = system
+    assert (etree.QName(dns).localname, dns.text) == ("dns", "10.0.0.0/8")
+    assert user.get("{urn:ietf:params:xml:ns:netconf:base:1.0}operation") == "remove"
+    assert [(etree.QName(leaf).localname, leaf.text) for leaf in user] == [
+        ("name", "ethernet-1/1")
+    ]
+
+
 def test_data_retrieve_sends_one_multi_root_filter(tmp_path):
     """`Data.retrieve()` selects compiled roots in one subtree filter."""
     from lxml import etree  # ty: ignore[missing-module-member] - lxml ships no stubs

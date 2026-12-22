@@ -4,7 +4,7 @@ import logging
 import os
 import re
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
@@ -342,10 +342,21 @@ def parse_instance_path(
     return segments
 
 
-def _is_leaf_list_entry(path: str) -> bool:
-    """True when the last segment is a ``[.='value']`` leaf-list entry."""
-    _, _, predicates = parse_instance_path_segment(path.rsplit("/", 1)[-1])
-    return len(predicates) == 1 and predicates[0][0] == "."
+def _leaf_list_node(path: str) -> str | None:
+    """The leaf-list a ``[.='value']`` entry path belongs to, None for any other path."""
+    *parents, last = split_instance_path(path)
+    _, _, predicates = parse_instance_path_segment(last)
+    if [key for key, _ in predicates] != ["."]:
+        return None
+    return "/" + "/".join([*parents, last.split("[", 1)[0]])
+
+
+def _lineage(path: str) -> list[str]:
+    """The paths from the top-level node down to ``path`` itself."""
+    lineage: list[str] = []
+    for segment in split_instance_path(path):
+        lineage.append(f"{lineage[-1] if lineage else ''}/{segment}")
+    return lineage
 
 
 def _is_key_leaf(path: str) -> bool:
@@ -362,19 +373,19 @@ def _is_key_leaf(path: str) -> bool:
     return prefix is None and any(key == name for key, _ in predicates)
 
 
-def _leaf_list_base(path: str) -> str:
-    head, _, last = path.rpartition("/")
-    bracket = last.find("[")
-    node = last[:bracket] if bracket != -1 else last
-    return f"{head}/{node}" if head else node
-
-
-def _leaf_list_sequences(mapping: Mapping[str, Any]) -> dict[str, list[Any]]:
-    sequences: dict[str, list[Any]] = {}
+def _split_leaf_lists(
+    mapping: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Split a map into its leaves and its leaf-lists, ``{node: {entry path: value}}``."""
+    leaves: dict[str, Any] = {}
+    leaf_lists: dict[str, dict[str, Any]] = {}
     for path, value in mapping.items():
-        if _is_leaf_list_entry(path):
-            sequences.setdefault(_leaf_list_base(path), []).append(value)
-    return sequences
+        node = _leaf_list_node(path)
+        if node is None:
+            leaves[path] = value
+        else:
+            leaf_lists.setdefault(node, {})[path] = value
+    return leaves, leaf_lists
 
 
 @dataclass(frozen=True)
@@ -416,7 +427,7 @@ class InstanceDiff(dict):
 
 
 def _collapse_removals(
-    removed: Mapping[str, Any], intended_keys: Mapping[str, Any] | list[str]
+    removed: Mapping[str, Any], intended: Iterable[str]
 ) -> dict[str, Removal]:
     """Collapse leaf-level removals to the highest wholly-removed node.
 
@@ -427,27 +438,19 @@ def _collapse_removals(
     A key leaf that does not collapse belongs to an entry that stays: the
     intent only left it out, since the predicates carry it. It is no removal.
     """
-    intended = list(intended_keys)
+    kept = {node for path in intended for node in _lineage(path)}
     groups: dict[str, dict[str, Any]] = {}
     for path, value in removed.items():
-        ancestor = path
-        while True:
-            parent = ancestor.rsplit("/", 1)[0]
-            if not parent:
-                break
-            if any(k == parent or k.startswith(parent + "/") for k in intended):
-                break
-            ancestor = parent
+        ancestor = next((node for node in _lineage(path) if node not in kept), path)
         if ancestor == path and _is_key_leaf(path):
             continue
         groups.setdefault(ancestor, {})[path] = value
 
     collapsed: dict[str, Removal] = {}
     for ancestor, leaves in groups.items():
-        last = ancestor.rsplit("/", 1)[-1]
         if ancestor in leaves:
             kind = "leaf"
-        elif "[" in last:
+        elif "[" in split_instance_path(ancestor)[-1]:
             kind = "list-entry"
         else:
             kind = "container"
@@ -465,31 +468,38 @@ def diff_instances(
     ``(running_sequence, intended_sequence)``. ``-`` is already collapsed, so
     ``plan()`` and ``reconcile()`` need only the diff.
     """
-    running_ll = _leaf_list_sequences(running_map)
-    intended_ll = _leaf_list_sequences(intended_map)
+    running, running_lists = _split_leaf_lists(running_map)
+    intended, intended_lists = _split_leaf_lists(intended_map)
     changed: dict[str, Any] = {}
-    for base in dict.fromkeys([*running_ll, *intended_ll]):
-        running_sequence = running_ll.get(base, [])
-        intended_sequence = intended_ll.get(base, [])
-        if running_sequence != intended_sequence:
-            changed[base] = (running_sequence, intended_sequence)
+    for node in dict.fromkeys([*running_lists, *intended_lists]):
+        old = list(running_lists.get(node, {}).values())
+        new = list(intended_lists.get(node, {}).values())
+        if old != new:
+            changed[node] = (old, new)
 
     added: dict[str, Any] = {}
-    removed: dict[str, Any] = {}
-    for path, value in intended_map.items():
-        if _is_leaf_list_entry(path):
-            continue
-        if path not in running_map:
+    for path, value in intended.items():
+        if path not in running:
             added[path] = value
-        elif running_map[path] != value:
-            changed[path] = (running_map[path], value)
-    for path, value in running_map.items():
-        if _is_leaf_list_entry(path):
-            continue
-        if path not in intended_map:
-            removed[path] = value
+        elif running[path] != value:
+            changed[path] = (running[path], value)
+    removed = _collapse_removals(
+        {path: value for path, value in running.items() if path not in intended},
+        intended_map,
+    )
 
-    return InstanceDiff(added, changed, _collapse_removals(removed, intended_map))
+    # A leaf-list inside a removed node goes with it: list its entries among
+    # what the removal deletes, not as a change of its own.
+    for node, entries in running_lists.items():
+        if node in intended_lists:
+            continue
+        for ancestor in _lineage(node):
+            if ancestor in removed:
+                removed[ancestor].leaves.update(entries)
+                del changed[node]
+                break
+
+    return InstanceDiff(added, changed, removed)
 
 
 @dataclass

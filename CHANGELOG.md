@@ -32,6 +32,12 @@ documented — a date-versioned scheme carries no compatibility promise.
   key. They are no longer removals; a hand-built `Removal` of a key leaf raises
   `ValueError`. Pinned by
   `::test_diff_instances_never_removes_the_key_of_a_kept_entry`.
+- **NETCONF diffs failed on a `/` inside a key or leaf-list value.** Paths were
+  split on every `/`, so removing the last list entry keyed `ethernet-1/1`, or
+  adding `10.0.0.0/8` to a leaf-list, raised before anything was sent. All
+  paths now go through the one quote-aware parser. A leaf-list inside a removed
+  node is listed in that `Removal.leaves` instead of as a separate `~`. Pinned
+  by `::test_diff_and_edit_accept_a_slash_inside_a_predicate`.
 
 ## [2026.12.15] - 2026-12-15
 
