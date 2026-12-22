@@ -77,8 +77,8 @@ sdk-verify = "yang2sdk.cli.sdk_verify:main"
 #
 # Bump with: uv lock --upgrade-package ty, then re-run the gates (docs/dev.md)
 dev = [
-    "ruff==0.17.7",
-    "ty==1.4.0",
+    "ruff==0.17.8",
+    "ty==1.5.0",
     "pyrefly==1.5.3",
     "pytest>=8.0.0",
     "pyyaml>=6.0.0",
