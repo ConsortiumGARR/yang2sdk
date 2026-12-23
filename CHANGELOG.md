@@ -45,6 +45,20 @@ documented — a date-versioned scheme carries no compatibility promise.
 
 ### Fixed
 
+- **NETCONF finite-depth `content="config"` reads asked for state.** On a device
+  without NMDA the depth filter listed `config false` nodes in a `<get-config>`,
+  which returns configuration only (RFC 6241 §7.1). SR Linux rejected the whole
+  read with `unknown-element`. A node with no configuration below it now returns
+  `None` without a request. Pinned by
+  `::test_netconf_config_depth_filter_names_no_state`.
+- **NETCONF finite-depth reads failed on lists with a `mandatory` leaf.** At the
+  depth boundary the client asked for the keys alone, then rejected the entries
+  for the missing leaf (`Field required`, SR Linux `/system/aaa` and
+  `/system/snmp`). Boundary entries now carry their mandatory leaves too. Pinned
+  by `::test_netconf_boundary_entries_carry_their_required_leaves`.
+  Known limit: SR Linux 25.10.1 returns nothing when any node named in a filter
+  is unset, against RFC 6241 §6.2.5, so a finite-depth read there can come back
+  empty. Use `depth="unbounded"` on a narrow navigator.
 - **NETCONF diffs could remove a container nobody asked to remove.** When the
   last mapped leaf of a container went, the whole container was removed, up to
   the top-level node: with a map of `/demo:top/location` alone, dropping that

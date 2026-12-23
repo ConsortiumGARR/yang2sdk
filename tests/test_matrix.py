@@ -4860,6 +4860,123 @@ def test_netconf_depth_filter_never_selects_a_whole_subtree(tmp_path):
     assert _depth_filter_tags(f_field3[0]) == {"value"}
 
 
+BOUNDARY_YANG = """module tbound {
+  prefix tb;
+  namespace "urn:test:tbound";
+  revision 2026-01-01;
+  container root {
+    leaf name { type string; }
+    leaf uptime { config false; type string; }
+    container stats { config false; leaf hits { type string; } }
+    container deeper {
+      leaf age { config false; type string; }
+      container inner { leaf cfg { type string; } }
+    }
+    container mixed {
+      leaf set { type string; }
+      leaf seen { config false; type string; }
+    }
+    list group {
+      key "id";
+      leaf id { type string; }
+      leaf type { type string; mandatory true; }
+      leaf label { type string; }
+    }
+  }
+}
+"""
+
+
+def test_netconf_config_depth_filter_names_no_state(tmp_path):
+    """`<get-config>` returns configuration only (RFC 6241 Sec 7.1), so its
+    filter must not name `config false` nodes. SR Linux 25.10.1 rejects the
+    whole request with `unknown-element` when it does.
+    """
+    from lxml import etree as _et  # ty: ignore[missing-module-member] - lxml ships no stubs
+
+    out, _ = _gen(tmp_path, "netconf", BOUNDARY_YANG, "tbound")
+    base = _import(out, "data_navigators._base")
+    models = _import(out, "data_models.tbound")
+    path = [("urn:test:tbound", "root", {})]
+
+    def tags(content):
+        built = base.build_depth_filter(path, models.Root, 3, content=content)
+        return {_et.QName(node).localname for node in built.iter()}
+
+    state = {"uptime", "stats", "hits", "seen"}
+    assert not tags("config") & state
+    assert {"name", "mixed", "set", "group"} <= tags("config")
+    # `<get>` returns both, so the other reads still ask for state.
+    assert state <= tags("all")
+    assert state <= tags("nonconfig")
+
+    # A state-only target has nothing to ask <get-config> for.
+    stats = [*path, ("urn:test:tbound", "stats", {})]
+    assert base.build_depth_filter(stats, models.Stats, 2, content="config") is None
+
+    class Offline:
+        has_nmda = False
+
+    # No configuration at any depth is "no data"; configuration that is only
+    # deeper than asked is a skeleton, because None would deny it exists.
+    read = {"content": "config", "depth": 2}
+    assert base.retrieve_bounded(Offline(), stats, models.Stats, **read) is None
+    deeper = [*path, ("urn:test:tbound", "deeper", {})]
+    skeleton = base.retrieve_bounded(Offline(), deeper, models.Deeper, **read)
+    assert skeleton._yang2sdk_skeleton is True
+
+    # The content must reach the builder from the public read path.
+    sent = []
+
+    class Client:
+        has_nmda = False
+
+        def retrieve(self, **kwargs):
+            sent.append(kwargs["filter_xml"])
+
+    base.retrieve_bounded(Client(), path, models.Root, content="config", depth=3)
+    assert not {_et.QName(node).localname for node in sent[0].iter()} & state
+
+
+def test_netconf_boundary_entries_carry_their_required_leaves(tmp_path):
+    """A boundary list entry must validate, so keys alone are not enough.
+
+    SR Linux 25.10.1 `/system/aaa` at depth 2 failed with `server_group.0.type
+    Field required`: the client had not asked for the mandatory leaf. Covers
+    the filter and the pruner.
+    """
+    from lxml import etree as _et  # ty: ignore[missing-module-member] - lxml ships no stubs
+
+    out, _ = _gen(tmp_path, "netconf", BOUNDARY_YANG, "tbound")
+    base = _import(out, "data_navigators._base")
+    models = _import(out, "data_models.tbound")
+    root_path = [("urn:test:tbound", "root", {})]
+    group_path = [*root_path, ("urn:test:tbound", "group", {})]
+
+    def shape(element):
+        return [(_et.QName(child).localname, shape(child)) for child in element]
+
+    entry = [("id", []), ("type", [])]
+    built = base.build_depth_filter(root_path, models.Root, 2)
+    assert ("group", entry) in shape(built)
+    _assert_filter_is_bounded(base, built, models.Root)
+    built = base.build_depth_filter(group_path, models.GroupItem, 1)
+    assert shape(built) == [("group", entry)]
+
+    group = "<group><id>a</id><type>t</type><label>l</label></group>"
+    root = _et.fromstring(f'<root xmlns="urn:test:tbound">{group}</root>')
+    base.prune_xml_tree_to_depth(root, models.Root, 2)
+    assert shape(root) == [("group", entry)]
+    model = models.Root.from_xml(_et.tostring(root))
+    assert model.group[0].type == "t"
+    assert model.group[0].label is None
+
+    # The entry as the target, at depth 1.
+    item = _et.fromstring(group.replace("<group>", '<group xmlns="urn:test:tbound">'))
+    base.prune_xml_tree_to_depth(item, models.GroupItem, 1)
+    assert shape(item) == entry
+
+
 def test_netconf_depth_pruner_matches_restconf_boundary(tmp_path):
     """The local safety net must use the same level convention as RESTCONF:
     target level 1, boundary containers/keyless lists removed, boundary keys

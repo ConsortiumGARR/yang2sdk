@@ -48,6 +48,42 @@ def _append_key_children(
         parent.append(_new_element(key_ns or fallback_ns, key_tag))
 
 
+def _required_leaves(model_cls: type) -> list[tuple[str, str | None]]:
+    """(tag, ns) of the non-key leaves a list entry cannot validate without.
+
+    These are the config `mandatory` leaves (RFC 7950 Sec 7.6.5): the emitter
+    gives containers, lists and leaf-lists a default.
+    """
+    required: list[tuple[str, str | None]] = []
+    for field_info in model_cls.model_fields.values():
+        extra = field_info.json_schema_extra or {}
+        tag = extra.get("tag")
+        if tag and not extra.get("is_key") and field_info.is_required():
+            required.append((tag, extra.get("ns")))
+    return required
+
+
+def _append_required_leaves(parent: etree._Element, model_cls: type) -> None:
+    """Select what a boundary entry needs, besides its keys, to validate.
+
+    Keys alone are a request whose answer the strict model rejects: SR Linux
+    25.10.1 `/system/aaa` at depth 2 came back as `server-group` entries
+    without their mandatory `type`.
+    """
+    for tag, ns in _required_leaves(model_cls):
+        parent.append(_new_element(ns, tag))
+
+
+def _prune_boundary_entry(element: etree._Element, model_cls: type) -> None:
+    """Reduce a boundary list entry to its keys and required leaves."""
+    required = _required_leaves(model_cls)
+    for child in list(element):
+        if not _is_key_element(child, model_cls) and not any(
+            _matches(child, tag, ns) for tag, ns in required
+        ):
+            element.remove(child)
+
+
 def _is_key_element(element: etree._Element, model_cls: type) -> bool:
     for name, field_info in model_cls.model_fields.items():
         extra = field_info.json_schema_extra or {}
@@ -98,21 +134,30 @@ def _populate_depth(
     depth: int,
     fields: list[str] | None = None,
     is_list_entry_target: bool = False,
+    content: str = "all",
 ) -> None:
     """Add selection nodes for levels up to `depth`, never a whole subtree.
 
     `level` is the level of `element` itself; the target is level 1. A list
     node and its entries share a level, so an entry's fields sit at
     `level + 1`. Keys are the addressability exception: they are always
-    emitted for a list collection or a nested list, even past the boundary.
+    emitted for a list collection or a nested list, even past the boundary,
+    together with the entry's required leaves (`_append_required_leaves`).
     A specific list-item target is different -- its path keys are already
     content matches, and adding empty key children there would turn the
     content match into a selection over every entry.
+
+    `content="config"` leaves out `config false` nodes. `<get-config>` returns
+    configuration only (RFC 6241 Sec 7.1), so naming state in its filter can
+    select nothing, and SR Linux 25.10.1 rejects the whole request with
+    `unknown-element`.
     """
     child_level = level + 1
     key_info = _field_key_info(model_cls)
     if key_info and not is_list_entry_target:
         _append_key_children(element, model_cls, etree.QName(element).namespace)
+        if child_level > depth:
+            _append_required_leaves(element, model_cls)
     if fields is None:
         selected = list(model_cls.model_fields.items())
     else:
@@ -131,6 +176,8 @@ def _populate_depth(
         if not tag:
             continue
         seen.add(name)
+        if content == "config" and extra.get("is_config") is False:
+            continue
         if extra.get("is_key") is True:
             # Keys were added above for a collection/nested list. For a
             # specific item target the path key is already the content match.
@@ -144,12 +191,14 @@ def _populate_depth(
         if child_level < depth:
             child = _new_element(ns, tag)
             element.append(child)
-            _populate_depth(child, child_cls, child_level, depth)
+            _populate_depth(child, child_cls, child_level, depth, content=content)
         elif child_level == depth and is_list and _field_key_info(child_cls):
-            # Boundary keyed list: keys only, so entries stay addressable.
+            # Boundary keyed list: keys, so entries stay addressable, plus
+            # required leaves, so they validate.
             child = _new_element(ns, tag)
             element.append(child)
             _append_key_children(child, child_cls, ns)
+            _append_required_leaves(child, child_cls)
         # A boundary container or keyless list is not added: an empty one
         # would select its whole subtree (RFC 6241 Sec 6.2.1).
 
@@ -177,6 +226,7 @@ def build_depth_filter(
     model_cls: type,
     depth: int,
     fields: list[str] | None = None,
+    content: str = "all",
 ) -> etree._Element | None:
     """Build an RFC 6241 subtree filter that cannot select past `depth`.
 
@@ -196,11 +246,33 @@ def build_depth_filter(
         depth,
         fields=fields,
         is_list_entry_target=is_list_entry_target,
+        content=content,
     )
     _remove_whole_subtree_triggers(target, model_cls)
     if _is_whole_subtree_trigger(target):
         return None
     return root
+
+
+def _has_config(model_cls: type, seen: set[type] | None = None) -> bool:
+    """True when the model holds a `config true` leaf or childless container."""
+    seen = set() if seen is None else seen
+    seen.add(model_cls)
+    for field_info in model_cls.model_fields.values():
+        extra = field_info.json_schema_extra or {}
+        if not extra.get("tag") or extra.get("is_config") is False:
+            continue
+        child_cls, _is_list = _child_model_and_kind(field_info.annotation)
+        if child_cls is None:
+            return True
+        if not any(
+            (child.json_schema_extra or {}).get("tag")
+            for child in child_cls.model_fields.values()
+        ):
+            return True
+        if child_cls not in seen and _has_config(child_cls, seen):
+            return True
+    return False
 
 
 class _SkeletonList(list):
@@ -256,7 +328,8 @@ def prune_xml_tree_to_depth(
     so an entry's children are one level deeper. Nodes through `max_depth`
     survive, with two exceptions: list keys always survive for addressability
     (even at max_depth + 1), and a keyed list sitting exactly on the boundary
-    keeps its keys while its other children are removed. Boundary containers
+    keeps its keys and required leaves (without which its entries cannot
+    validate) while its other children are removed. Boundary containers
     and keyless lists are removed entirely. `anydata`/`anyxml` are leaf-like,
     so their internal content is not depth-counted.
 
@@ -272,6 +345,10 @@ def prune_xml_tree_to_depth(
     # the whole model graph (1355 classes / 34s cold on G30) before the reply
     # was even parsed -- once per recursion level.
     if not hasattr(model_cls, "model_fields"):
+        return
+
+    if current_depth + 1 > max_depth and _field_key_info(model_cls):
+        _prune_boundary_entry(element, model_cls)
         return
 
     for field_info in model_cls.model_fields.values():
@@ -294,9 +371,7 @@ def prune_xml_tree_to_depth(
                 prune_xml_tree_to_depth(child, child_cls, max_depth, child_level)
             elif child_level == max_depth:
                 if is_list and _field_key_info(child_cls):
-                    for grandchild in list(child):
-                        if not _is_key_element(grandchild, child_cls):
-                            child.remove(grandchild)
+                    _prune_boundary_entry(child, child_cls)
                 else:
                     element.remove(child)
             else:
@@ -674,7 +749,14 @@ def retrieve_bounded(
     requested = validate_depth(depth)
     label = "/".join(tag for _ns, tag, _keys in path)
     if requested is not None and not getattr(client, "has_nmda", False):
-        xml_filter = build_depth_filter(path, model_cls, requested, fields=fields)
+        xml_filter = build_depth_filter(
+            path, model_cls, requested, fields=fields, content=content
+        )
+        if xml_filter is None and content == "config" and not _has_config(model_cls):
+            # Not a depth limit: a state-only node has no configuration to read
+            # at any depth, so this is "no data", not a skeleton.
+            log.debug("%s holds no configuration; not reading the device.", label)
+            return _SkeletonList() if is_list_collection else None
         if xml_filter is None:
             log.warning(
                 "depth=%s on %s would select the whole subtree; returning a "

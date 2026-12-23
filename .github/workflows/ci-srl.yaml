@@ -180,8 +180,10 @@ jobs:
         # since SR Linux has :candidate). That is why it does not belong in the
         # notconf smoke matrix.
         #
-        # Measured locally against 25.10.1: 291 pass / 0 fail / 170 skip, with
-        # `verify-restore: config digest matches snapshot`.
+        # Measured locally against 25.10.1: 146 pass / 0 fail / 267 skip. Many
+        # reads come back empty: this device ANDs the sibling nodes of a subtree
+        # filter (see tests/test_srl_netconf.py), and a finite depth is a filter
+        # that names every child. Zero failures here is not full coverage.
         id: srl-sdk-verify
         continue-on-error: true
         run: |
