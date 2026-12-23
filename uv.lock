@@ -1192,7 +1192,7 @@ wheels = [
 
 [[package]]
 name = "yang2sdk"
-version = "2026.12.15"
+version = "2026.12.23"
 source = { editable = "." }
 dependencies = [
     { name = "jinja2" },

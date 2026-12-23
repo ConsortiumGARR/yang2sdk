@@ -7,6 +7,8 @@ documented — a date-versioned scheme carries no compatibility promise.
 
 ## [Unreleased]
 
+## [2026.12.23] - 2026-12-23
+
 ### Added
 
 - **Documentation site.** A Zensical site under `documentation/`, written from
