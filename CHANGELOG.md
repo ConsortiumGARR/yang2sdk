@@ -75,6 +75,17 @@ documented — a date-versioned scheme carries no compatibility promise.
   paths now go through the one quote-aware parser. A leaf-list inside a removed
   node is listed in that `Removal.leaves` instead of as a separate `~`. Pinned
   by `::test_diff_and_edit_accept_a_slash_inside_a_predicate`.
+- **`content="nonconfig"` reads failed next to a `mandatory` config leaf.** A
+  state-only reply does not carry that leaf (RFC 8040 §4.8.1, RFC 8526 §3.1.1),
+  but both clients required it (`Field required`, SR Linux `/system`). In these
+  reads it is now `None`; every other check, and every other read, is as strict
+  as before. Pinned by
+  `::test_netconf_nonconfig_read_tolerates_absent_mandatory_config` and
+  `::test_restconf_nonconfig_read_tolerates_absent_mandatory_config`.
+- **NETCONF `content="nonconfig"` lost list keys and leaked configuration.**
+  Reading a list or one of its entries directly dropped the keys (SR Linux
+  `/interface`), and `client.data.retrieve()` returned configuration too on a
+  device without NMDA.
 
 ## [2026.12.15] - 2026-12-15
 

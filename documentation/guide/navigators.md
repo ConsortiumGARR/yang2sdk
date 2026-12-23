@@ -86,6 +86,10 @@ The return value is a model instance: the container's model, a list entry's
 model, or a `list` of entry models for a collection. NETCONF returns `None`
 when the device has no data for the node.
 
+A `content="nonconfig"` read carries no configuration except list keys, so
+`mandatory` configuration leaves are `None` in its models, whatever their type
+hint says.
+
 === "NETCONF"
 
     - With no `source`, a `content="config"` read targets `running`. Any

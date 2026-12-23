@@ -1,7 +1,7 @@
-from typing import Any, Literal
+from typing import Any, Literal, Self
 from collections import defaultdict
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
 
 class YangBaseModel(BaseModel):
@@ -44,6 +44,63 @@ class YangBaseModel(BaseModel):
                     f"Found nodes from multiple cases: {list(cases)}"
                 )
         return self
+
+    @classmethod
+    def _validate_reply(cls, data: Any, content: str) -> Self:
+        """Validate a reply; a state-only one may lack `mandatory` config leaves.
+
+        Children first: pydantic validates nested dicts inside the parent's
+        call, so each one is replaced by its model before the parent sees it.
+        """
+        if content != "nonconfig" or not isinstance(data, dict):
+            return cls.model_validate(data)
+        data = dict(data)
+        for name, field_info in cls.model_fields.items():
+            sub = _child_yang_model(field_info.annotation)
+            if sub is None:
+                continue
+            for key in (name, field_info.alias):
+                value = data.get(key) if key is not None else None
+                if isinstance(value, list):
+                    data[key] = [
+                        sub._validate_reply(item, content) if isinstance(item, dict) else item
+                        for item in value
+                    ]
+                elif isinstance(value, dict) and not _is_list(field_info.annotation):
+                    # A `{}` in place of `[]` is left to RestconfList.
+                    data[key] = sub._validate_reply(value, content)
+        try:
+            return cls.model_validate(data)
+        except ValidationError as error:
+            return cls._build_without_required_config(data, error)
+
+    @classmethod
+    def _build_without_required_config(cls, data: dict[str, Any], error: ValidationError) -> Self:
+        """Build the model with its missing `mandatory` config leaves as None.
+
+        `content="nonconfig"` asks for state only (RFC 8040 Sec 4.8.1), so a
+        `mandatory` config leaf next to it is legitimately absent. `error` is
+        re-raised when anything else is wrong, a missing list key included;
+        every value that is present is still validated.
+        """
+        missing: set[str] = set()
+        for name, field_info in cls.model_fields.items():
+            extra = field_info.json_schema_extra or {}
+            if not field_info.is_required() or name in data or field_info.alias in data:
+                continue
+            if extra.get("is_key") or extra.get("is_config") is False:
+                raise error
+            missing.add(name)
+        if any(e["type"] != "missing" or len(e["loc"]) != 1 for e in error.errors()):
+            raise error
+        model = cls.model_construct(_fields_set=set())
+        model.__dict__.update(dict.fromkeys(missing))
+        for name, field_info in cls.model_fields.items():
+            for key in (name, field_info.alias):
+                if key is not None and key in data:
+                    cls.__pydantic_validator__.validate_assignment(model, name, data[key])
+                    break
+        return model
 
     def model_dump(self, *, content: Literal["config", "all", "nonconfig"] = "all", **kwargs: Any) -> dict[str, Any]:
         # Force JSON mode to ensure 64-bit numbers become strings and Enums become values
@@ -127,6 +184,15 @@ def _has_content(value: Any) -> bool:
     if isinstance(value, list):
         return any(_has_content(v) for v in value)
     return value is not None
+
+
+def _is_list(annotation: Any) -> bool:
+    """True for a `list[...]` annotation, through Annotated/Optional."""
+    from typing import get_args, get_origin
+
+    return get_origin(annotation) is list or any(
+        _is_list(arg) for arg in get_args(annotation)
+    )
 
 
 def _child_yang_model(annotation: Any) -> type[YangBaseModel] | None:

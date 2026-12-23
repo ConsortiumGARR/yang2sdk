@@ -28,7 +28,8 @@ class Data(Node):
         uncompiled module and ``extra="forbid"`` cannot fire.
         """
         from ..data_models import Data as DataModel
-        from ._base import build_root_filter
+        from ..data_models._base import NONCONFIG_READ
+        from ._base import build_root_filter, prune_xml_to_content
 
         roots = build_root_filter(DataModel, fields)
         xml_data = self._client.retrieve(
@@ -40,9 +41,12 @@ class Data(Node):
         )
         if xml_data is None:
             return None
+        # A legacy <get> returns state and configuration (RFC 6241 Sec 7.7).
+        prune_xml_to_content(xml_data, DataModel, content)
         return DataModel.from_xml(
             etree.tostring(xml_data),
             module_namespaces=self._client.module_namespaces,
+            context=NONCONFIG_READ if content == "nonconfig" else None,
         )
 
     {% if not data_props %}
