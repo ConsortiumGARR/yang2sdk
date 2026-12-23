@@ -4868,6 +4868,10 @@ BOUNDARY_YANG = """module tbound {
     leaf name { type string; }
     leaf uptime { config false; type string; }
     container stats { config false; leaf hits { type string; } }
+    container deeper {
+      leaf age { config false; type string; }
+      container inner { leaf cfg { type string; } }
+    }
     container mixed {
       leaf set { type string; }
       leaf seen { config false; type string; }
@@ -4906,9 +4910,20 @@ def test_netconf_config_depth_filter_names_no_state(tmp_path):
     assert state <= tags("all")
     assert state <= tags("nonconfig")
 
-    # A state-only target has nothing to ask <get-config> for: skeleton.
+    # A state-only target has nothing to ask <get-config> for.
     stats = [*path, ("urn:test:tbound", "stats", {})]
     assert base.build_depth_filter(stats, models.Stats, 2, content="config") is None
+
+    class Offline:
+        has_nmda = False
+
+    # No configuration at any depth is "no data"; configuration that is only
+    # deeper than asked is a skeleton, because None would deny it exists.
+    read = {"content": "config", "depth": 2}
+    assert base.retrieve_bounded(Offline(), stats, models.Stats, **read) is None
+    deeper = [*path, ("urn:test:tbound", "deeper", {})]
+    skeleton = base.retrieve_bounded(Offline(), deeper, models.Deeper, **read)
+    assert skeleton._yang2sdk_skeleton is True
 
     # The content must reach the builder from the public read path.
     sent = []

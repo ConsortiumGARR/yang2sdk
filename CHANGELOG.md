@@ -48,7 +48,8 @@ documented — a date-versioned scheme carries no compatibility promise.
 - **NETCONF finite-depth `content="config"` reads asked for state.** On a device
   without NMDA the depth filter listed `config false` nodes in a `<get-config>`,
   which returns configuration only (RFC 6241 §7.1). SR Linux rejected the whole
-  read with `unknown-element`. Pinned by
+  read with `unknown-element`. A node with no configuration below it now returns
+  `None` without a request. Pinned by
   `::test_netconf_config_depth_filter_names_no_state`.
 - **NETCONF finite-depth reads failed on lists with a `mandatory` leaf.** At the
   depth boundary the client asked for the keys alone, then rejected the entries

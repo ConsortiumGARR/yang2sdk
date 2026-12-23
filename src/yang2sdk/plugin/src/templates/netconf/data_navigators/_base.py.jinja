@@ -254,6 +254,27 @@ def build_depth_filter(
     return root
 
 
+def _has_config(model_cls: type, seen: set[type] | None = None) -> bool:
+    """True when the model holds a `config true` leaf or childless container."""
+    seen = set() if seen is None else seen
+    seen.add(model_cls)
+    for field_info in model_cls.model_fields.values():
+        extra = field_info.json_schema_extra or {}
+        if not extra.get("tag") or extra.get("is_config") is False:
+            continue
+        child_cls, _is_list = _child_model_and_kind(field_info.annotation)
+        if child_cls is None:
+            return True
+        if not any(
+            (child.json_schema_extra or {}).get("tag")
+            for child in child_cls.model_fields.values()
+        ):
+            return True
+        if child_cls not in seen and _has_config(child_cls, seen):
+            return True
+    return False
+
+
 class _SkeletonList(list):
     """The `[]` returned when a finite-depth list filter collapsed.
 
@@ -731,6 +752,11 @@ def retrieve_bounded(
         xml_filter = build_depth_filter(
             path, model_cls, requested, fields=fields, content=content
         )
+        if xml_filter is None and content == "config" and not _has_config(model_cls):
+            # Not a depth limit: a state-only node has no configuration to read
+            # at any depth, so this is "no data", not a skeleton.
+            log.debug("%s holds no configuration; not reading the device.", label)
+            return _SkeletonList() if is_list_collection else None
         if xml_filter is None:
             log.warning(
                 "depth=%s on %s would select the whole subtree; returning a "
