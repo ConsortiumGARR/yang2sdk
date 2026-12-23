@@ -108,7 +108,7 @@ with NetconfClient(
     verify=False,
 ) as client:  # lab container
     name = client.data.srl_nokia_system_system.name
-    print(name.retrieve(content="config", depth=2))
+    print(name.retrieve(content="config", depth="unbounded"))
     name.update({"host-name": "leaf1"})
     client.validate(source="candidate")
     client.commit()
@@ -126,6 +126,12 @@ them.
   `<get>`/`<get-config>`/`<edit-config>` and enforces depth with subtree
   filters. Matching on the module name instead would send every read to a
   `<get-data>` the device rejects.
+- **Finite-depth reads can come back empty.** RFC 6241 §6.2.5 makes the sibling
+  nodes of a subtree filter a union. SR Linux returns nothing for a container
+  when any node named in the filter is unset. Since `depth` is enforced here by
+  naming the wanted children, a finite-depth read of a configured node can return
+  `None` or `[]`. Pass `depth="unbounded"` on a narrow navigator: it sends that
+  node alone, which the device answers in full.
 - **Augmented namespaces.** Nodes such as `/system/name`, `/system/aaa` and
   `/system/ssh-server` are defined by augmenting modules and travel in those
   modules' namespaces. The generated models declare exactly that.

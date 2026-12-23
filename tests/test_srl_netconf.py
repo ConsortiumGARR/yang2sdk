@@ -1,9 +1,17 @@
 """SR Linux (containerlab) NETCONF integration — LAB ONLY.
 
 Runs against the single SR Linux node described in tests/srl/README.md.
-Everything is depth-bounded and subtree-filtered: this file never requests
-the root datastore (README.md safety rule — a full read on a real device can
-spike CPU and trigger a watchdog reboot).
+Everything is subtree-filtered: this file never requests the root datastore
+(README.md safety rule — a full read on a real device can spike CPU and trigger
+a watchdog reboot).
+
+Reads pass ``depth="unbounded"`` on one target, which sends that target as a
+bare selection node. A finite depth cannot be used here: RFC 6241 has no depth
+parameter, so the client lists the wanted children, and SR Linux 25.10.1 ANDs
+sibling selection nodes. Measured on ``/interface``: ``name`` + ``admin-state``
+answers, adding an unconfigured ``description`` returns an empty ``<data>``.
+RFC 6241 Sec 6.2.5 makes them a union, so this is a device deviation; the
+generated client does not work around it.
 
 Requires ``--integration`` / NOTCONF_RUN_INTEGRATION=1 *and* a reachable lab.
 Credentials and endpoint come from ``tests/srl/lab.py``, which reads the
@@ -308,7 +316,7 @@ def test_read_system_config_validates(srl_client):
     then turned that single unknown element into 127 extra_forbidden errors.
     """
     model = _system_nav(srl_client).retrieve(
-        source="running", content="config", depth=4
+        source="running", content="config", depth="unbounded"
     )
     assert model is not None, "no <system> config returned"
     assert model.management is not None, "system/management missing from the model"
@@ -340,7 +348,7 @@ def test_state_data_is_stripped_from_write_bodies(srl_client):
     target = _first_interface_list(srl_client)
     if target is None:
         pytest.skip("no generated interfaces list navigator")
-    existing = target.retrieve(source="running", content="all", depth=2)
+    existing = target.retrieve(source="running", content="all", depth="unbounded")
     if not existing:
         pytest.skip("device exposes no interface entries")
     item = existing[0]
@@ -379,8 +387,8 @@ def test_hostname_mutate_restore(srl_client):
     nav = _system_nav(srl_client)
     # The container only carries <host-name> in operational state, so the
     # baseline is read there while the write goes to the candidate datastore.
-    operational = nav.retrieve(source="operational", content="all", depth=3)
-    model = nav.retrieve(source="candidate", content="config", depth=3)
+    operational = nav.retrieve(source="operational", content="all", depth="unbounded")
+    model = nav.retrieve(source="candidate", content="config", depth="unbounded")
     if (
         operational is None
         or operational.name is None
@@ -523,7 +531,7 @@ def test_throwaway_interface_crud(srl_client):
         got = None
         for _ in range(10):
             got = target(TEST_INTERFACE).retrieve(
-                source=target_ds, content="config", depth=3
+                source=target_ds, content="config", depth="unbounded"
             )
             if got is not None:
                 break
@@ -534,7 +542,7 @@ def test_throwaway_interface_crud(srl_client):
             assert target(TEST_INTERFACE).update(got), "update rejected"
             assert (
                 target(TEST_INTERFACE)
-                .retrieve(source=target_ds, content="config", depth=3)
+                .retrieve(source=target_ds, content="config", depth="unbounded")
                 .description
                 == "yang2sdk-updated"
             )
@@ -545,36 +553,49 @@ def test_throwaway_interface_crud(srl_client):
         except Exception:  # noqa: BLE001, S110 - best-effort cleanup
             pass
     assert (
-        target(TEST_INTERFACE).retrieve(source=target_ds, content="config", depth=3)
+        target(TEST_INTERFACE).retrieve(
+            source=target_ds, content="config", depth="unbounded"
+        )
         is None
     ), "throwaway interface survived deletion in the candidate datastore"
 
 
-def _config_state_fields(model_cls) -> tuple[set[str], set[str]]:
-    """(config field names, state field names) from the generated metadata."""
-    config, state = set(), set()
-    for name, info in model_cls.model_fields.items():
-        extra = info.json_schema_extra or {}
-        if "tag" not in extra:
-            continue  # injected attribute (nc_operation), never a wire node
-        (state if extra.get("is_config") is False else config).add(name)
+def _payload_leaves(model: Any, prefix: str = "") -> tuple[set[str], set[str]]:
+    """(config leaf paths, state leaf paths) the payload actually carried.
+
+    Leaves only: a config container or list survives a `nonconfig` read as the
+    shell around its state descendants, and a list keeps its keys, so neither
+    is a leak. `model_fields_set`, not `is not None`: pydantic materialises
+    YANG defaults, so a leaf the filter removed would still look present.
+    """
+    from pydantic import BaseModel
+
+    config: set[str] = set()
+    state: set[str] = set()
+    for name in model.model_fields_set:
+        extra: dict[str, Any] = type(model).model_fields[name].json_schema_extra or {}
+        if "tag" not in extra or extra.get("is_key"):
+            continue  # injected attribute (nc_operation), or addressability
+        value = getattr(model, name)
+        children = [
+            item
+            for item in (value if isinstance(value, list) else [value])
+            if isinstance(item, BaseModel)
+        ]
+        for child in children:
+            child_config, child_state = _payload_leaves(child, f"{prefix}{name}/")
+            config |= child_config
+            state |= child_state
+        if not children and value not in (None, []):
+            (state if extra.get("is_config") is False else config).add(prefix + name)
     return config, state
 
 
-def _payload_fields(model) -> set[str]:
-    """Fields the payload actually carried.
-
-    `getattr(model, f, None) is not None` is wrong here: pydantic materialises a
-    leaf's YANG default during validation, so it is never None and a node the
-    content filter removed still looks present. Measured on this node:
-    `egress-mac-filtering` (default "false") read as config-present after a
-    `content="nonconfig"` read, while the undefaulted `acl_filter` and
-    `policers` lists were correctly dropped -- one defaulted leaf, one false
-    alarm. `exclude_unset` is the honest test.
-    """
-    if model is None:
-        return set()
-    return set(model.model_dump(exclude_unset=True).keys())
+def _first(result: Any) -> Any:
+    """A list navigator returns its entries; judge the content split on one."""
+    if isinstance(result, list):
+        return result[0] if result else None
+    return result
 
 
 def test_content_filter_splits_config_from_state(srl_client):
@@ -600,51 +621,26 @@ def test_content_filter_splits_config_from_state(srl_client):
     Any navigator carrying both kinds of leaf is accepted, so the test does
     not break when the vendor renames a container.
     """
-    chosen = None
     for name in _property_names(srl_client.data):
         nav = getattr(srl_client.data, name)
         try:
-            model = nav.retrieve(content="all", depth=2)
+            model = _first(nav.retrieve(content="all", depth="unbounded"))
         except Exception:  # noqa: BLE001, S112 - probing nodes for one with both
             continue
-        if model is None:
-            continue
-        config, state = _config_state_fields(type(model))
-        if (
-            config
-            and state
-            and (_payload_fields(model) & config)
-            and (_payload_fields(model) & state)
-        ):
-            chosen = (name, nav, config, state)
+        if model is not None and all(_payload_leaves(model)):
             break
-    if chosen is None:
+    else:
         pytest.skip("no top-level navigator carries both config and state leaves")
 
-    name, nav, config, state = chosen
-
     def got(content):
-        return _payload_fields(nav.retrieve(content=content, depth=2))
+        result = _first(nav.retrieve(content=content, depth="unbounded"))
+        assert result is not None, f"content={content!r} returned nothing"
+        return _payload_leaves(result)
 
-    as_all, as_config, as_nonconfig = got("all"), got("config"), got("nonconfig")
+    config, state = got("nonconfig")
+    assert not config, f"content='nonconfig' leaked config leaves {sorted(config)}"
+    assert state, "content='nonconfig' returned no state leaf"
 
-    leaked = as_nonconfig & config
-    assert not leaked, (
-        f"content='nonconfig' leaked config fields {sorted(leaked)}: this node "
-        f"replies to <get> with config and state mixed, so the client must strip it"
-    )
-    assert as_nonconfig & state, (
-        f"content='nonconfig' returned no state leaf: {_sorted(as_nonconfig)}"
-    )
-    assert as_config & config, (
-        f"content='config' dropped every config leaf although content='all' "
-        f"returned {sorted(as_all & config)}"
-    )
-    leaked_state = as_config & state
-    assert not leaked_state, (
-        f"content='config' leaked state fields {sorted(leaked_state)}"
-    )
-
-
-def _sorted(names) -> list[str]:
-    return sorted(names)
+    config, state = got("config")
+    assert config, "content='config' returned no config leaf"
+    assert not state, f"content='config' leaked state leaves {sorted(state)}"
