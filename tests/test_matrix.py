@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, ClassVar, cast, get_args
 
 import pytest
+from pydantic import ValidationError
 
 from yang2sdk import layout
 from yang2sdk.cli import model_gaps
@@ -5298,6 +5299,119 @@ def test_netconf_content_pruning_keeps_list_keys(tmp_path):
     assert model.items[0].id == "a"
     assert model.items[0].state == "S"
     assert model.items[0].cfg is None
+
+
+NONCONFIG_YANG = """module tnonc {
+  prefix tn;
+  namespace "urn:test:tnonc";
+  revision 2026-01-01;
+  container root {
+    list group {
+      key "id";
+      leaf id { type string; }
+      leaf type { type string; mandatory true; }
+      leaf size { type uint8; mandatory true; }
+      leaf mode { type enumeration { enum a; enum b; enum c; enum d; } mandatory true; }
+      leaf label { type string; default "x"; }
+      leaf hits { config false; type uint32; }
+      container peer {
+        leaf role { type string; mandatory true; }
+        leaf state { config false; type string; }
+      }
+    }
+  }
+}
+"""
+
+# What a server that filters sends (NMDA, RESTCONF): no config leaf but the key.
+_NONCONFIG_GROUP = (
+    "<group><id>a</id><hits>5</hits><peer><state>up</state></peer></group>"
+)
+# What a legacy <get> sends: configuration and state together.
+_MIXED_GROUP = (
+    "<group><id>a</id><type>t</type><size>1</size><mode>b</mode><label>l</label>"
+    "<hits>5</hits><peer><role>r</role><state>up</state></peer></group>"
+)
+
+
+def _assert_state_only(entry):
+    assert (entry.id, entry.hits, entry.peer.state) == ("a", 5, "up")
+    assert (entry.type, entry.size, entry.mode, entry.peer.role) == (None,) * 4
+    assert entry.model_fields_set == {"id", "hits", "peer"}, "defaults are not data"
+    assert entry.label == "x"
+
+
+@pytest.mark.parametrize("group", [_NONCONFIG_GROUP, _MIXED_GROUP])
+@pytest.mark.filterwarnings("error")
+def test_netconf_nonconfig_read_tolerates_absent_mandatory_config(tmp_path, group):
+    """A state-only read cannot carry the `mandatory` config leaves next to the
+    state, whether the server filtered (RFC 8526) or the client pruned a legacy
+    <get> (RFC 6241 Sec 7.7). SR Linux 25.10.1 `/system` failed with `Field
+    required`, and `/interface` lost the keys of its own entries.
+    """
+    from lxml import etree as _et  # ty: ignore[missing-module-member] - lxml ships no stubs
+
+    out, _ = _gen(tmp_path, "netconf", NONCONFIG_YANG, "tnonc")
+    nav = _import(out, "data_navigators")
+
+    def data(body=group):
+        reply = (
+            '<data xmlns="urn:ietf:params:xml:ns:netconf:base:1.0">'
+            f'<root xmlns="urn:test:tnonc">{body}</root></data>'
+        )
+        client, _ = _netconf_depth_client(replies=[_et.fromstring(reply)])
+        return nav.Data(client, [])
+
+    read = {"content": "nonconfig", "depth": "unbounded"}
+    root = data().tnonc_root.retrieve(**read)
+    _assert_state_only(root.group[0])
+    # An entry that is itself the target, as a collection and by key.
+    _assert_state_only(data().tnonc_root.group.retrieve(**read)[0])
+    _assert_state_only(data().tnonc_root.group("a").retrieve(**read))
+    _assert_state_only(data().retrieve(content="nonconfig").tnonc_root.group[0])
+    # The instance stays usable.
+    assert root.model_dump(exclude_unset=True)["group"][0]["hits"] == 5
+    assert b"<type" not in root.to_xml(exclude_none=True)
+
+    # Nothing else is relaxed.
+    with pytest.raises(ValidationError, match="Field required"):
+        data(_NONCONFIG_GROUP).tnonc_root.retrieve(content="all", depth="unbounded")
+    with pytest.raises(ValidationError, match="hits"):
+        data(group.replace(">5<", ">many<")).tnonc_root.retrieve(**read)
+    with pytest.raises(ValidationError, match="id"):
+        data(group.replace("<id>a</id>", "")).tnonc_root.retrieve(**read)
+
+
+@pytest.mark.filterwarnings("error")
+def test_restconf_nonconfig_read_tolerates_absent_mandatory_config(tmp_path):
+    """Same contract on RESTCONF, where `?content=nonconfig` is applied by the
+    server (RFC 8040 Sec 4.8.1).
+    """
+    out, _ = _gen(tmp_path, "restconf", NONCONFIG_YANG, "tnonc")
+    nav = _import(out, "data_navigators")
+
+    def data(**changes):
+        entry = {"id": "a", "hits": 5, "peer": {"state": "up"}, **changes}
+        entry = {k: v for k, v in entry.items() if v is not None}
+        return nav.Data(
+            _Recorder(reply={"tnonc:root": {"group": [entry]}}), "/data", ""
+        )
+
+    read = {"content": "nonconfig", "depth": "unbounded"}
+    root = data().tnonc_root.retrieve(**read)
+    _assert_state_only(root.group[0])
+    assert root.model_dump(exclude_unset=True)["group"][0]["hits"] == 5
+    # An empty container is a container, not a truncated list.
+    assert data(peer={}).tnonc_root.retrieve(**read).group[0].peer.role is None
+
+    with pytest.raises(ValidationError, match="Field required"):
+        data().tnonc_root.retrieve(content="all", depth="unbounded")
+    with pytest.raises(ValidationError, match="hits"):
+        data(hits="many").tnonc_root.retrieve(**read)
+    with pytest.raises(ValidationError, match="id"):
+        data(id=None).tnonc_root.retrieve(**read)
+    with pytest.raises(ValidationError, match="Extra inputs"):
+        data(bogus=1).tnonc_root.retrieve(**read)
 
 
 def test_logging_redacts_passphrase_and_never_leaks_the_error_body(tmp_path):

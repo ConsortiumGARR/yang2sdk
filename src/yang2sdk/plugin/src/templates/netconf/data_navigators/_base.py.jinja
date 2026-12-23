@@ -6,6 +6,7 @@ from ..session_manager import NetconfClient, validate_depth
 from ..session_manager import key_text_matches, parse_instance_path_segment, split_instance_path
 from ..data_models._base import (
     NAMESPACE_MODULES,
+    NONCONFIG_READ,
     _child_model_and_kind,
     _predicate_value,
 )
@@ -792,17 +793,21 @@ def retrieve_bounded(
         return [] if is_list_collection else None
 
     module_namespaces = getattr(client, "module_namespaces", {})
+    context = NONCONFIG_READ if content == "nonconfig" else None
+    # A list entry keeps its keys when it is the target, too.
+    is_entry = is_list_collection or bool(path[-1][2])
     if is_list_collection:
         matched = find_xml_nodes(xml_data, path)
         result = []
         for node in matched:
             if requested is not None:
                 prune_xml_tree_to_depth(node, model_cls, requested)
-            prune_xml_to_content(node, model_cls, content)
+            prune_xml_to_content(node, model_cls, content, preserve_keys=is_entry)
             result.append(
                 model_cls.from_xml(
                     etree.tostring(node),
                     module_namespaces=module_namespaces,
+                    context=context,
                 )
             )
         return result
@@ -812,10 +817,11 @@ def retrieve_bounded(
         return None
     if requested is not None:
         prune_xml_tree_to_depth(matched, model_cls, requested)
-    prune_xml_to_content(matched, model_cls, content)
+    prune_xml_to_content(matched, model_cls, content, preserve_keys=is_entry)
     return model_cls.from_xml(
         etree.tostring(matched),
         module_namespaces=module_namespaces,
+        context=context,
     )
 
 

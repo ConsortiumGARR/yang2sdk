@@ -14,7 +14,7 @@ class {{ node.class_name }}Node(Node):
     def retrieve(self, *, content: str = "all", with_defaults: str = "report-all", depth: int | str = 2, fields: list[str] | None = None) -> {{ node.pydantic_module }}.{{ node.class_name }}:
         from ..data_models.{{ node.pydantic_module }} import {{ node.class_name }}
         resp = self._retrieve(content=content, with_defaults=with_defaults, depth=depth, fields=fields)
-        return {{ node.class_name }}.model_validate(resp)
+        return {{ node.class_name }}._validate_reply(resp, content)
 
     def update(self, data: {{ node.pydantic_module }}.{{ node.class_name }} | dict | str | None = None, **kwargs: Any) -> None:
         from ..data_models.{{ node.pydantic_module }} import {{ node.class_name }}
@@ -67,7 +67,7 @@ class {{ node.item_class_name }}Node(ItemNode):
     def retrieve(self, *, content: str = "all", with_defaults: str = "report-all", depth: int | str = 2, fields: list[str] | None = None) -> {{ node.pydantic_module }}.{{ node.item_class_name }}:
         from ..data_models.{{ node.pydantic_module }} import {{ node.item_class_name }}
         resp = self._retrieve(content=content, with_defaults=with_defaults, depth=depth, fields=fields)
-        return {{ node.item_class_name }}.model_validate(resp)
+        return {{ node.item_class_name }}._validate_reply(resp, content)
 
     def update(self, data: {{ node.pydantic_module }}.{{ node.item_class_name }} | dict | str | None = None, **kwargs: Any) -> None:
         from ..data_models.{{ node.pydantic_module }} import {{ node.item_class_name }}
@@ -137,7 +137,7 @@ class {{ node.list_class_name }}Node(ListNode[{{ node.item_class_name }}Node]):
     def retrieve(self, *, content: str = "all", with_defaults: str = "report-all", depth: int | str = 2, fields: list[str] | None = None) -> list[{{ node.pydantic_module }}.{{ node.item_class_name }}]:
         from ..data_models.{{ node.pydantic_module }} import {{ node.item_class_name }}
         resp = self._retrieve(content=content, with_defaults=with_defaults, depth=depth, fields=fields)
-        return [{{ node.item_class_name }}.model_validate(item) for item in resp]
+        return [{{ node.item_class_name }}._validate_reply(item, content) for item in resp]
 
     def create(self, data: list[{{ node.pydantic_module }}.{{ node.item_class_name }}]) -> None:
         payload = [x.model_dump(content="config", exclude_unset=True) for x in data]

@@ -3,7 +3,7 @@ from collections.abc import Mapping
 from enum import Enum
 from typing import Annotated, Any, ClassVar, Literal, Self, get_args, get_origin, Union
 import types
-from pydantic import ConfigDict, BaseModel, BeforeValidator, model_validator
+from pydantic import ConfigDict, BaseModel, BeforeValidator, ValidationError, model_validator
 from pydantic_xml import BaseXmlModel, attr
 from lxml import etree
 from decimal import Decimal
@@ -16,6 +16,9 @@ from ..session_manager import parse_instance_path_segment as _parse_segment
 from ..session_manager import split_instance_path as _split_instance_path
 
 NETCONF_BASE_NS = "urn:ietf:params:xml:ns:netconf:base:1.0"
+
+# Validation context of a state-only read, see `NetconfBaseModel.model_validate`.
+NONCONFIG_READ = {"content": "nonconfig"}
 
 # Inverted once at import: an instance-identifier names each node by its
 # DEFINING module (RFC 7951 Sec 6.11), and the model metadata carries
@@ -972,6 +975,49 @@ class NetconfBaseModel(NetconfXmlModel, nsmap={"nc": NETCONF_BASE_NS}):
     # **nsmap)`), so the per-module `_ModuleBase` in models.py only has to add
     # the default namespace and the import prefixes.
     nc_operation: str | None = attr(name="operation", ns="nc", default=None)
+
+    @classmethod
+    def model_validate(cls, obj: Any, *, context: Any = None, **kwargs: Any) -> Self:
+        """Validate `obj`; a state-only read may lack `mandatory` config leaves.
+
+        pydantic-xml calls this for every model it builds, children first, and
+        passes `context` through, so the exception applies at every level of a
+        `content="nonconfig"` reply and nowhere else.
+        """
+        try:
+            return super().model_validate(obj, context=context, **kwargs)
+        except ValidationError as error:
+            if context != NONCONFIG_READ or not isinstance(obj, dict):
+                raise
+            return cls._build_without_required_config(obj, error)
+
+    @classmethod
+    def _build_without_required_config(cls, data: dict[str, Any], error: ValidationError) -> Self:
+        """Build the model with its missing `mandatory` config leaves as None.
+
+        `content="nonconfig"` asks for state only (RFC 8526 Sec 3.1.1), so a
+        `mandatory` config leaf next to it is legitimately absent. `error` is
+        re-raised when anything else is wrong, a missing list key included;
+        every value that is present is still validated.
+        """
+        missing: set[str] = set()
+        for name, field_info in cls.model_fields.items():
+            extra = field_info.json_schema_extra or {}
+            if not field_info.is_required() or name in data or field_info.alias in data:
+                continue
+            if extra.get("is_key") or extra.get("is_config") is False:
+                raise error
+            missing.add(name)
+        if any(e["type"] != "missing" or len(e["loc"]) != 1 for e in error.errors()):
+            raise error
+        model = cls.model_construct(_fields_set=set())
+        model.__dict__.update(dict.fromkeys(missing))
+        for name, field_info in cls.model_fields.items():
+            for key in (name, field_info.alias):
+                if key is not None and key in data:
+                    cls.__pydantic_validator__.validate_assignment(model, name, data[key])
+                    break
+        return model
 
     @model_validator(mode="before")
     @classmethod
