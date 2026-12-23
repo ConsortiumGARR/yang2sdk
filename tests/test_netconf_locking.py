@@ -5,7 +5,7 @@ Offline (no device, no docker). A small client is generated into
 is what is pinned.
 
 The regression: ``with NetconfClient(...)`` locks the candidate on entry, and
-``plan()`` / ``reconcile()`` locked it again. Sec 7.5 makes the server refuse a
+``plan()`` / ``apply()`` locked it again. Sec 7.5 makes the server refuse a
 lock already held by *any* session, the requester included, so every plan run
 inside a ``with`` block failed with ``lock-denied`` although nobody else held
 the lock. The fake manager below enforces exactly that rule.
@@ -170,21 +170,21 @@ def test_plan_inside_with_reuses_the_session_lock(make_client) -> None:
     assert fake.locked == set()
 
 
-def test_reconcile_inside_with_reuses_the_session_lock(make_client) -> None:
+def test_apply_inside_with_reuses_the_session_lock(make_client) -> None:
     client, fake = make_client()
     with client:
-        assert client.reconcile({}, commit=False) is True
+        assert client.apply({}, commit=False) is True
         assert "candidate" in fake.locked
         assert fake.ops("unlock") == []
     assert fake.ops("lock") == [("lock", "candidate")]
     assert fake.ops("unlock") == [("unlock", "candidate")]
 
 
-def test_plan_then_reconcile_in_one_with_block(make_client) -> None:
+def test_plan_then_apply_in_one_with_block(make_client) -> None:
     client, fake = make_client()
     with client:
         assert client.plan({}).ok is True
-        assert client.reconcile({}) is True
+        assert client.apply({}) is True
     assert len(fake.ops("lock")) == 1
     assert len(fake.ops("unlock")) == 1
 

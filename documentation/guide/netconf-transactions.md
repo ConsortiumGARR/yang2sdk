@@ -53,7 +53,7 @@ When you write to **`running`** and the device advertises
 `discard_changes()` is the right tool, and never with `<edit-data>`, which
 already behaves that way.
 
-## Instance maps, diff, plan, reconcile
+## Instance maps, diff, plan, apply
 
 For declarative workflows, NETCONF models can be flattened into a map of
 **instance-identifier → value**. Two maps can be diffed. The client can dry-run
@@ -91,13 +91,41 @@ validation. `…_json` variants exist for both.
 
 The result has three parts. `"+"` / `.added` holds new paths with values.
 `"~"` / `.changed` holds paths whose value changed, as `(old, new)`; a
-leaf-list counts as one ordered sequence, so any reorder is a change. `"-"` /
-`.removed` holds removals, collapsed to the **highest wholly-removed node**:
-when every leaf of a container or list entry is gone, you get one removal of
-`kind="container"` or `"list-entry"` instead of one per leaf. Key leaves are
-never removed on their own.
+leaf-list is one entry carrying its old and new values. `"-"` /
+`.removed` holds removals. Each leaf is removed on its own, except in two cases
+where the node goes as a whole: a list entry (`kind="list-entry"`), because its
+keys cannot be deleted alone, and a container with a `presence` statement
+(`kind="container"`), because its existence is configuration (RFC 7950 §7.5.1).
 
-### Plan (dry run) and reconcile (apply)
+`print(d)` shows all of it, one line per leaf:
+
+```text
++ /demo:top/port[name='2']/mode: x
+~ /demo:top/port[name='1']/mode: x → y
+- /demo:top/location: lab
+- /demo:top/port[name='3']  (list-entry, removed whole, including anything not listed)
+    - name: 3
+    - mode: x
+```
+
+Values are printed as they are, passwords included.
+
+!!! warning "The diff covers everything in the two maps"
+    Whatever is in the running map and not in the intended one is a removal,
+    including nodes the device created by itself. If you manage only part of
+    the configuration, restrict **both** maps to that part first.
+
+    A list entry or `presence` container that goes is deleted with everything
+    the device holds in it, also what your maps left out. Check `d.removed`
+    before applying.
+
+Order is a change only for `ordered-by user` nodes (RFC 7950 §7.7.7). A
+reordered list appears as `~ <list path> (order)`, and the edit moves its
+entries with `yang:insert`. Everywhere else the device picks the order and the
+diff ignores it. The order is the maps' iteration order, so save maps with
+`model_dump_instances_json(path, sort_keys=False)` if they hold such lists.
+
+### Plan (dry run) and apply
 
 ```python
 result = client.plan(d)  # never applies to running, never commits
@@ -105,7 +133,7 @@ print(result.xml)  # the <config> that would be sent
 print(result.ok, result.validated, result.errors)
 
 if result.ok:
-    client.reconcile(d)  # edit -> validate -> commit on candidate
+    client.apply(d)  # edit -> validate -> commit on candidate
 ```
 
 The `<config>` built for the diff above:
@@ -121,6 +149,10 @@ The `<config>` built for the diff above:
 </config>
 ```
 
+`result.xml` is exactly what `apply()` sends. If the device rejects the edit,
+`result.ok` is `False` and `result.errors` holds its reasons. A denied lock or a
+transport error raises, because then nothing was checked.
+
 `plan()` picks the strongest check the device supports:
 
 | Device offers | What `plan()` does | `validated` |
@@ -130,15 +162,17 @@ The `<config>` built for the diff above:
 | `:candidate` only | stage on a locked candidate, `<validate>` if available, then discard | `"datastore"` / `"edit"` |
 | neither | builds the message only and warns that it was **not** validated | `"none"`, `ok=None` |
 
-`reconcile(diff, target=None, commit=True)` runs the same edit for real. On
+`apply(diff, target=None, commit=True)` runs the same edit for real. On
 the candidate it locks, edits, validates (if available) and commits. On any
-failure it discards the candidate. `commit=True` is the default here, because
+failure it discards the candidate. Without a candidate it locks `running`,
+writes it directly and unlocks; if the lock is denied it raises and sends
+nothing. `commit=True` is the default here, because
 `plan()` is expected to have run first.
 
 !!! note "Candidate scope"
     Staging and discarding act on the **whole** candidate. Inside a `with
     client:` block, anything this session staged earlier is discarded by
-    `plan()` and committed by `reconcile()` together with the diff.
+    `plan()` and committed by `apply()` together with the diff.
 
 ## Low-level edits
 

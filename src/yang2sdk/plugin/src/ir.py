@@ -254,6 +254,17 @@ class IRModule:
     instance_identifier_nodes: set[tuple[tuple[str, str], ...]] = field(
         default_factory=set
     )
+    #: Data path of every ``ordered-by user`` list, and leaf-list, of the
+    #: module's config tree. Entry order is data only there (RFC 7950
+    #: Sec 7.7.7): the diff compares it, and the edit restores it.
+    user_ordered_lists: set[tuple[tuple[str, str], ...]] = field(default_factory=set)
+    user_ordered_leaf_lists: set[tuple[tuple[str, str], ...]] = field(
+        default_factory=set
+    )
+    #: Data path of every config container with a ``presence`` statement: its
+    #: existence is configuration (RFC 7950 Sec 7.5.1), so the diff removes it
+    #: as a node. Any other container is only its content.
+    presence_containers: set[tuple[tuple[str, str], ...]] = field(default_factory=set)
     models: list[IRModel] = field(default_factory=list)
     enums: list[IREnum] = field(default_factory=list)
     nav_nodes: list[IRNavNode] = field(default_factory=list)
@@ -416,8 +427,13 @@ class IRBuilder:
             counter += 1
             candidate_name = f"{base_name}_{counter}"
 
-    def _collect_instance_identifier_nodes(self, stmt, path: tuple = ()) -> None:
-        """Record the data path of every instance-identifier leaf under ``stmt``.
+    def _collect_wire_nodes(self, stmt, path: tuple = ()) -> None:
+        """Record the data paths the model-free plan builder has to know.
+
+        Those are the instance-identifier leaves, the ``presence`` containers
+        and the ``ordered-by user`` lists and leaf-lists under ``stmt``. The
+        last two matter to configuration edits only (``ordered-by`` is ignored
+        on state data, RFC 7950 Sec 7.7.7), so ``config false`` is left out.
 
         Walks pyang's expanded tree (``i_children``), where a ``uses`` is
         already replaced by the grouping's nodes and an augment's nodes hang
@@ -427,20 +443,29 @@ class IRBuilder:
         """
         for child in getattr(stmt, "i_children", None) or []:
             if child.keyword in ("choice", "case", "input", "output"):
-                self._collect_instance_identifier_nodes(child, path)
+                self._collect_wire_nodes(child, path)
                 continue
             child_path = (*path, (self._get_module_namespace(child), child.arg))
+            if getattr(child, "i_config", None) is not False:
+                ordered_by = child.search_one("ordered-by")
+                if ordered_by is not None and ordered_by.arg == "user":
+                    if child.keyword == "list":
+                        self.ir.user_ordered_lists.add(child_path)
+                    else:
+                        self.ir.user_ordered_leaf_lists.add(child_path)
+                if child.keyword == "container" and child.search_one("presence"):
+                    self.ir.presence_containers.add(child_path)
             if child.keyword in ("leaf", "leaf-list"):
                 if self._get_leaf_type(child)[1].get("_instance_identifier"):
                     self.ir.instance_identifier_nodes.add(child_path)
                 continue
-            self._collect_instance_identifier_nodes(child, child_path)
+            self._collect_wire_nodes(child, child_path)
 
     def build(self) -> IRModule:
         self._resolve_names(self.module)
         self._collect_groupings(self.module)
         if self.target_format == "netconf":
-            self._collect_instance_identifier_nodes(self.module)
+            self._collect_wire_nodes(self.module)
 
         for grouping in self.groupings.values():
             if self._get_module_name(grouping) == self.module.arg:

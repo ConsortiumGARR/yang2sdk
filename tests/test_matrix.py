@@ -2246,10 +2246,9 @@ def test_model_validate_instances_rebuilds_the_model_from_the_map(tmp_path):
 def test_diff_instances_classifies_and_collapses(tmp_path):
     """`diff_instances` is the plan's input: leaf-level buckets, collapsed `-`.
 
-    A leaf removal stays a leaf when an unchanged sibling survives; a whole
-    list entry or container collapses to that node, so `plan()` can emit one
-    `remove` at the right granularity without needing the running/intended
-    maps again.
+    A leaf removal stays a leaf; a whole list entry collapses to that node, so
+    `plan()` can emit one `remove` at the right granularity without needing the
+    running/intended maps again.
     """
     out = _gen_netconf(INSTANCE_ID_YANG, "tid", tmp_path)
     session = _import(out, "session_manager")
@@ -2277,16 +2276,13 @@ def test_diff_instances_classifies_and_collapses(tmp_path):
 
     assert diff["+"] == {}
     assert diff["~"]["/tid:system/hostname"] == ("old", "new")
-    assert diff["~"]["/tid:system/dns"] == (
-        ["1.1.1.1", "8.8.8.8"],
-        ["8.8.8.8", "1.1.1.1"],
-    )
+    # `dns` is ordered-by system: the server picks the order, so it is no change.
+    assert "/tid:system/dns" not in diff["~"]
     assert set(diff["-"]) == {
         "/tid:system/user[name='bob']",
-        "/tid:system/user[name='alice']/tidadd:prefs",
+        "/tid:system/user[name='alice']/tidadd:prefs/addr[ip='10.0.0.1']",
     }
     assert diff["-"]["/tid:system/user[name='bob']"].kind == "list-entry"
-    assert diff["-"]["/tid:system/user[name='alice']/tidadd:prefs"].kind == "container"
     assert "/tid:system/level" not in diff["-"]
 
     # An unchanged sibling blocks the collapse: only the leaf is deleted.
@@ -2345,6 +2341,426 @@ def test_build_config_emits_one_surgical_edit(tmp_path):
     assert user.get("{urn:ietf:params:xml:ns:netconf:base:1.0}operation") == "remove"
     assert [etree.QName(child).localname for child in user] == ["name"]
     assert user[0].text == "bob"
+
+
+def test_build_config_sends_each_list_key_once(tmp_path):
+    """A `+` key leaf is the entry's own predicate, never a second element.
+
+    `model_dump_instances()` emits the key leaf next to the predicate, so the
+    documented dump -> diff -> apply flow rendered `<name>` twice for every
+    new list entry. An entry holding nothing but its keys must still be created.
+    """
+    from lxml import etree  # ty: ignore[missing-module-member] - lxml ships no stubs
+
+    out = _gen_netconf(INSTANCE_ID_YANG, "tid", tmp_path)
+    session = _import(out, "session_manager")
+    models = _import(out, "data_models.tid")
+
+    intended = models.System.model_validate(
+        {
+            "user": [{"name": "alice", "enabled": True}, {"name": "bob"}],
+            "server": [{"ip": "192.0.2.1", "port": 80}],
+            "flag": [{"on": True}],
+            "marker": [{"tag": ""}],
+            "mode": [{"m": "foo-bar", "note": "n"}],
+        }
+    ).model_dump_instances("/tid:system")
+    diff = session.diff_instances({}, intended)
+    system = session.build_config(diff, session.MODULE_NAMESPACES)[0]
+
+    assert [
+        [(etree.QName(leaf).localname, leaf.text) for leaf in entry] for entry in system
+    ] == [
+        [("name", "alice"), ("enabled", "true")],
+        [("name", "bob")],
+        [("ip", "192.0.2.1"), ("port", "80")],
+        [("on", "true")],
+        [("tag", "")],
+        [("m", "foo-bar"), ("note", "n")],
+    ]
+
+    # A same-named leaf augmented from another module is not the key.
+    namespaces = {**session.MODULE_NAMESPACES, "other": "urn:test:other"}
+    augmented = session.InstanceDiff(
+        {"/tid:system/user[name='alice']/other:name": "x"}, {}, {}
+    )
+    user = session.build_config(augmented, namespaces)[0][0]
+    assert [(leaf.tag, leaf.text) for leaf in user] == [
+        ("{urn:test:tid}name", "alice"),
+        ("{urn:test:other}name", "x"),
+    ]
+
+    # A predicate and a key leaf naming two entries have no single meaning.
+    conflicting = session.InstanceDiff(
+        {"/tid:system/user[name='alice']/name": "bob"}, {}, {}
+    )
+    with pytest.raises(ValueError, match="conflicting values"):
+        session.build_config(conflicting, session.MODULE_NAMESPACES)
+
+
+def test_diff_instances_never_removes_the_key_of_a_kept_entry(tmp_path):
+    """An intent may omit the key leaves (the predicates carry them).
+
+    The running map always has them, so they used to come out as removals and
+    the edit asked the device to delete the key of an entry it had to keep.
+    """
+    out = _gen_netconf(INSTANCE_ID_YANG, "tid", tmp_path)
+    session = _import(out, "session_manager")
+
+    alice = "/tid:system/user[name='alice']"
+    running = {f"{alice}/name": "alice", f"{alice}/enabled": True}
+    diff = session.diff_instances(running, {f"{alice}/enabled": False})
+    assert diff["-"] == {}
+    assert diff["~"] == {f"{alice}/enabled": (True, False)}
+
+    # A whole entry still collapses, and still lists its key among its leaves.
+    gone = session.diff_instances(running, {"/tid:system/hostname": "r1"})
+    assert gone["-"][alice].kind == "list-entry"
+    assert gone["-"][alice].leaves == running
+
+    # A same-named leaf augmented from another module is an ordinary leaf.
+    augmented = f"{alice}/other:name"
+    diff = session.diff_instances(
+        {**running, augmented: "x"}, {f"{alice}/enabled": True}
+    )
+    assert list(diff["-"]) == [augmented]
+
+    # A hand-built removal of a key is a mistake, not an edit to send.
+    removal = session.Removal(path=f"{alice}/name", kind="leaf")
+    with pytest.raises(ValueError, match="remove the list entry"):
+        session.build_config(
+            session.InstanceDiff({}, {}, {removal.path: removal}),
+            session.MODULE_NAMESPACES,
+        )
+
+
+PRESENCE_YANG = """module tpr {
+  yang-version 1.1;
+  prefix p;
+  namespace "urn:test:tpr";
+  revision 2026-01-01;
+
+  container ne {
+    leaf name { type string; }
+    leaf location { type string; }
+    container box {
+      leaf x { type string; }
+      leaf-list l { type string; }
+      container deep { leaf z { type string; } }
+    }
+    list slot {
+      key "id";
+      leaf id { type string; }
+      container card {
+        presence "installed";
+        leaf mode { type string; }
+        leaf-list tag { type string; }
+        container opt { leaf o { type string; } }
+      }
+    }
+    container state { config false; presence "s"; leaf up { type string; } }
+  }
+}
+"""
+
+
+def test_a_removal_never_reaches_what_the_maps_do_not_cover(tmp_path):
+    """RFC 7950 Sec 7.5.1: a container without `presence` is only its content.
+
+    Regression: a map holding one leaf of `ne`, minus that leaf, came out as
+    the removal of the whole `ne` container, i.e. of the device's entire
+    configuration under it.
+    """
+    out = _gen_netconf(PRESENCE_YANG, "tpr", tmp_path)
+    session = _import(out, "session_manager")
+
+    diff = session.diff_instances({"/tpr:ne/location": "lab"}, {})
+    assert {path: r.kind for path, r in diff["-"].items()} == {
+        "/tpr:ne/location": "leaf"
+    }
+    ne = session.build_config(diff, session.MODULE_NAMESPACES)[0]
+    operation = "{urn:ietf:params:xml:ns:netconf:base:1.0}operation"
+    assert ne.get(operation) is None
+    assert [leaf.get(operation) for leaf in ne] == ["remove"]
+
+    # An emptied container: each leaf and leaf-list goes, the container is
+    # never named.
+    diff = session.diff_instances(
+        {
+            "/tpr:ne/box/x": "1",
+            "/tpr:ne/box/l[.='a']": "a",
+            "/tpr:ne/box/deep/z": "2",
+        },
+        {},
+    )
+    assert set(diff["-"]) == {"/tpr:ne/box/x", "/tpr:ne/box/deep/z"}
+    assert diff["~"] == {"/tpr:ne/box/l": (["a"], [])}
+
+
+def test_presence_containers_and_list_entries_are_removed_whole(tmp_path):
+    out = _gen_netconf(PRESENCE_YANG, "tpr", tmp_path)
+    session = _import(out, "session_manager")
+    ns = "urn:test:tpr"
+    # `state` is config false: it is never edited.
+    assert session.PRESENCE_CONTAINERS == {((ns, "ne"), (ns, "slot"), (ns, "card"))}
+
+    slot = "/tpr:ne/slot[id='1/1']"
+    running = {
+        f"{slot}/id": "1/1",
+        f"{slot}/card/mode": "a",
+        f"{slot}/card/opt/o": "b",
+    }
+    diff = session.diff_instances(running, {f"{slot}/id": "1/1"})
+    assert {path: r.kind for path, r in diff["-"].items()} == {
+        f"{slot}/card": "container"
+    }
+    assert set(diff["-"][f"{slot}/card"].leaves) == {
+        f"{slot}/card/mode",
+        f"{slot}/card/opt/o",
+    }
+
+    # Also when the maps know it by a leaf-list alone.
+    tag = f"{slot}/card/tag[.='t']"
+    diff = session.diff_instances(
+        {f"{slot}/id": "1/1", tag: "t"}, {f"{slot}/id": "1/1"}
+    )
+    assert diff["~"] == {}
+    assert diff["-"][f"{slot}/card"].leaves == {tag: "t"}
+
+    # The outermost removable node wins.
+    diff = session.diff_instances(running, {})
+    assert {path: r.kind for path, r in diff["-"].items()} == {slot: "list-entry"}
+    assert diff["-"][slot].leaves == running
+
+    # Something intended inside keeps the presence container.
+    diff = session.diff_instances(
+        running, {f"{slot}/id": "1/1", f"{slot}/card/mode": "a"}
+    )
+    assert list(diff["-"]) == [f"{slot}/card/opt/o"]
+
+
+def test_diff_and_edit_accept_a_slash_inside_a_predicate(tmp_path):
+    """A quoted predicate value may hold `/` (RFC 7950 Sec 14).
+
+    The diff split paths on every `/`, so removing the only entry of a list
+    keyed `ethernet-1/1` collapsed to a truncated path, and a leaf-list value
+    such as `10.0.0.0/8` was taken for a leaf: both failed to render.
+    """
+    from lxml import etree  # ty: ignore[missing-module-member] - lxml ships no stubs
+
+    out = _gen_netconf(INSTANCE_ID_YANG, "tid", tmp_path)
+    session = _import(out, "session_manager")
+
+    entry = "/tid:system/user[name='ethernet-1/1']"
+    running = {
+        "/tid:system/hostname": "r1",
+        f"{entry}/name": "ethernet-1/1",
+        f"{entry}/enabled": True,
+        f"{entry}/role[.='a/b']": "a/b",
+    }
+    intended = {
+        "/tid:system/hostname": "r1",
+        "/tid:system/dns[.='10.0.0.0/8']": "10.0.0.0/8",
+    }
+    diff = session.diff_instances(running, intended)
+
+    assert diff["+"] == {}
+    assert diff["~"] == {"/tid:system/dns": ([], ["10.0.0.0/8"])}
+    assert list(diff["-"]) == [entry]
+    assert diff["-"][entry].kind == "list-entry"
+    # The leaf-list of a removed entry is listed with it, not as a `~`.
+    assert set(diff["-"][entry].leaves) == set(running) - {"/tid:system/hostname"}
+
+    system = session.build_config(diff, session.MODULE_NAMESPACES)[0]
+    dns, user = system
+    assert (etree.QName(dns).localname, dns.text) == ("dns", "10.0.0.0/8")
+    assert user.get("{urn:ietf:params:xml:ns:netconf:base:1.0}operation") == "remove"
+    assert [(etree.QName(leaf).localname, leaf.text) for leaf in user] == [
+        ("name", "ethernet-1/1")
+    ]
+
+
+USER_ORDERED_YANG = """module tuo {
+  yang-version 1.1;
+  prefix u;
+  namespace "urn:test:tuo";
+  revision 2026-01-01;
+
+  identity algo;
+  identity aes { base algo; }
+  identity des { base algo; }
+
+  container top {
+    leaf-list cipher { type string; ordered-by user; }
+    leaf-list algo { type identityref { base algo; } ordered-by user; }
+    leaf-list tag { type string; }
+    list rule {
+      key "name seq";
+      ordered-by user;
+      leaf name { type string; }
+      leaf seq { type uint8; }
+      leaf action { type string; }
+      list hop { key "id"; ordered-by user; leaf id { type string; } }
+    }
+    list port { key "id"; leaf id { type string; } }
+    list event { config false; ordered-by user; key "id"; leaf id { type string; } }
+  }
+}
+"""
+
+
+def _apply_user_ordered_edit(config, before):
+    """Apply an edit to `{list name: [entry, ...]}` as RFC 7950 Sec 7.7.9 / 7.8.6
+    tell the server to: one element at a time, in document order. An entry is
+    its value (leaf-list) or its tuple of key values (list)."""
+    from lxml import etree  # ty: ignore[missing-module-member] - lxml ships no stubs
+
+    yang = "{urn:ietf:params:xml:ns:yang:1}"
+    state = {name: list(entries) for name, entries in before.items()}
+    for element in config[0]:
+        name = etree.QName(element).localname
+        keys = {"rule": 2, "port": 1}.get(name)
+        entry = element.text if keys is None else tuple(k.text for k in element[:keys])
+        entries = state.setdefault(name, [])
+        if element.get("{urn:ietf:params:xml:ns:netconf:base:1.0}operation"):
+            entries.remove(entry)
+            continue
+        insert = element.get(f"{yang}insert")
+        if insert is None:
+            if entry not in entries:
+                entries.append(entry)
+            continue
+        if entry in entries:
+            entries.remove(entry)
+        if insert == "first":
+            entries.insert(0, entry)
+            continue
+        assert insert == "after"
+        if keys is None:
+            anchor = element.get(f"{yang}value")
+        else:
+            found = re.findall(r"\[tuo:[\w-]+='([^']*)'\]", element.get(f"{yang}key"))
+            assert len(found) == keys
+            anchor = tuple(found)
+        # The anchor MUST be an existing entry: index() raises otherwise.
+        entries.insert(entries.index(anchor) + 1, entry)
+    return state
+
+
+def test_user_ordered_nodes_are_listed_and_state_data_is_not(tmp_path):
+    out = _gen_netconf(USER_ORDERED_YANG, "tuo", tmp_path)
+    session = _import(out, "session_manager")
+
+    def path(*names):
+        return tuple(("urn:test:tuo", name) for name in names)
+
+    assert session.USER_ORDERED_LISTS == {
+        path("top", "rule"),
+        path("top", "rule", "hop"),
+    }
+    assert session.USER_ORDERED_LEAF_LISTS == {
+        path("top", "cipher"),
+        path("top", "algo"),
+    }
+
+
+def test_order_is_a_change_only_where_the_user_owns_it(tmp_path):
+    """RFC 7950 Sec 7.7.7: order is configuration only with `ordered-by user`."""
+    out = _gen_netconf(USER_ORDERED_YANG, "tuo", tmp_path)
+    session = _import(out, "session_manager")
+    models = _import(out, "data_models.tuo")
+
+    def dump(names):
+        return models.Top.model_validate(
+            {
+                "cipher": names,
+                "tag": names,
+                "port": [{"id": name} for name in names],
+                "rule": [{"name": name, "seq": 1} for name in names],
+            }
+        ).model_dump_instances("/tuo:top")
+
+    diff = session.diff_instances(dump(["a", "b"]), dump(["b", "a"]))
+    a, b = "[name='a'][seq='1']", "[name='b'][seq='1']"
+    assert (diff["+"], diff["-"]) == ({}, {})
+    assert diff["~"] == {
+        "/tuo:top/cipher": (["a", "b"], ["b", "a"]),
+        "/tuo:top/rule": ([a, b], [b, a]),
+    }
+
+    # A new entry that goes last needs no move: `+` already says it all.
+    diff = session.diff_instances(dump(["a"]), dump(["a", "b"]))
+    assert "/tuo:top/rule" not in diff["~"]
+
+
+def test_user_ordered_edit_reaches_the_intended_order(tmp_path):
+    """Every order over a small alphabet, additions and removals included."""
+    from itertools import permutations
+
+    out = _gen_netconf(USER_ORDERED_YANG, "tuo", tmp_path)
+    session = _import(out, "session_manager")
+    models = _import(out, "data_models.tuo")
+
+    def dump(names):
+        return models.Top.model_validate(
+            {
+                "cipher": names,
+                "rule": [
+                    {"name": name, "seq": 1, "action": f"{name}{len(names)}"}
+                    for name in names
+                ],
+            }
+        ).model_dump_instances("/tuo:top")
+
+    def state(names):
+        return {"cipher": list(names), "rule": [(name, "1") for name in names]}
+
+    orders = [list(p) for size in (1, 2, 3, 4) for p in permutations("abcd", size)]
+    for old in (["a"], ["a", "b", "c"], ["d", "b"]):
+        for new in orders:
+            diff = session.diff_instances(dump(old), dump(new))
+            config = session.build_config(diff, session.MODULE_NAMESPACES)
+            if len(config) == 0:
+                assert old == new
+                continue
+            assert _apply_user_ordered_edit(config, state(old)) == state(new), (
+                old,
+                new,
+            )
+
+
+def test_user_ordered_edit_nests_and_binds_the_anchor_prefix(tmp_path):
+    """A nested reorder must not create its outer entry out of turn, and the
+    QNames in `yang:key` / `yang:value` need their prefix declared too."""
+    out = _gen_netconf(USER_ORDERED_YANG, "tuo", tmp_path)
+    session = _import(out, "session_manager")
+    models = _import(out, "data_models.tuo")
+
+    def dump(rules, hops, algos):
+        return models.Top.model_validate(
+            {
+                "algo": algos,
+                "rule": [
+                    {"name": name, "seq": 1, "hop": [{"id": hop} for hop in hops]}
+                    for name in rules
+                ],
+            }
+        ).model_dump_instances("/tuo:top")
+
+    diff = session.diff_instances(
+        dump(["a", "b", "c"], ["1", "2"], ["tuo:aes", "tuo:des"]),
+        dump(["c", "b", "a"], ["2", "1"], ["tuo:des", "tuo:aes"]),
+    )
+    config = session.build_config(diff, session.MODULE_NAMESPACES)
+    session.bind_module_prefixes(config, session.MODULE_NAMESPACES)
+    rules = config.findall(".//{urn:test:tuo}rule")
+    assert [rule[0].text for rule in rules] == ["c", "b", "a"]
+    yang = "{urn:ietf:params:xml:ns:yang:1}"
+    assert rules[1].get(f"{yang}key") == "[tuo:name='c'][tuo:seq='1']"
+    for element in config.iter():
+        for value in (element.get(f"{yang}key"), element.get(f"{yang}value")):
+            if value and ":" in value:
+                assert element.nsmap["tuo"] == "urn:test:tuo"
 
 
 def test_data_retrieve_sends_one_multi_root_filter(tmp_path):
@@ -2490,7 +2906,7 @@ def test_plan_falls_back_to_candidate_and_refuses_a_dirty_one(tmp_path):
         raise AssertionError("the datastores must not be read")
 
     held = _plan_client(session, _held_locks={"candidate"}, retrieve=no_read)
-    assert session.NetconfClient.reconcile(held, diff) is True
+    assert session.NetconfClient.apply(held, diff) is True
     assert [event[0] for event in held.events] == ["edit", "validate", "commit"]
 
     clean = _plan_client(session, retrieve=no_read)
@@ -2526,15 +2942,158 @@ def test_plan_falls_back_when_test_only_is_rejected(tmp_path):
     assert any(event[0] == "discard_changes" for event in client.events)
 
 
-def test_reconcile_commits_even_when_auto_commit_is_false(tmp_path):
-    """`plan` is expected first, so `reconcile` commits by default; auto_commit
+def test_print_diff_shows_every_leaf_created_changed_and_deleted(tmp_path):
+    out = _gen_netconf(USER_ORDERED_YANG, "tuo", tmp_path)
+    session = _import(out, "session_manager")
+    rule = "/tuo:top/rule[name='a/b'][seq='1']"
+
+    diff = session.InstanceDiff(
+        {"/tuo:top/port[id='2']/id": "2"},
+        {
+            f"{rule}/action": ("deny", "permit\nlog"),
+            "/tuo:top/tag": (["x"], ["x", "y"]),
+            "/tuo:top/cipher": (["aes", "des"], []),
+            "/tuo:top/rule": (["[name='a']", "[name='b']"], ["[name='b']"]),
+        },
+        {
+            f"{rule}/hop[id='1']": session.Removal(
+                f"{rule}/hop[id='1']", "list-entry", {f"{rule}/hop[id='1']/id": "1"}
+            ),
+            "/tuo:top/flag": session.Removal(
+                "/tuo:top/flag", "leaf", {"/tuo:top/flag": True}
+            ),
+        },
+    )
+    whole = "removed whole, including anything not listed"
+    assert str(diff).splitlines() == [
+        "+ /tuo:top/port[id='2']/id: 2",
+        f"~ {rule}/action: deny → 'permit\\nlog'",
+        "~ /tuo:top/tag: [x] → [x, y]",
+        "- /tuo:top/cipher: [aes, des]",
+        "~ /tuo:top/rule (order): [[name='a'], [name='b']] → [[name='b']]",
+        f"- {rule}/hop[id='1']  (list-entry, {whole})",
+        "    - id: 1",
+        "- /tuo:top/flag: true",
+    ]
+    assert str(session.diff_instances({}, {})) == "(no changes)"
+
+
+def _rpc_error(tag):
+    class Rejected(RuntimeError):
+        rpc_error_tag = tag
+
+    return Rejected(f"NETCONF RPC Error: {tag}")
+
+
+def _raiser(error):
+    def call(*args, **kwargs):
+        raise error
+
+    return call
+
+
+def test_plan_reports_a_rejection_and_keeps_the_xml(tmp_path):
+    """A device's "no" is the answer plan() was asked for, not a failure to
+    plan: it comes back with the message. A transport error still raises."""
+    out = _gen_netconf(INSTANCE_ID_YANG, "tid", tmp_path)
+    session = _import(out, "session_manager")
+    diff = session.InstanceDiff({"/tid:system/hostname": "r1"}, {}, {})
+    plan = session.NetconfClient.plan
+
+    for overrides, validated in (
+        ({"edit": _raiser(_rpc_error("bad-element"))}, "edit"),
+        ({"validate": _raiser(_rpc_error("operation-failed"))}, "datastore"),
+        (
+            {"edit": _raiser(_rpc_error("bad-element")), "has_validate_1_1": True},
+            "syntax",
+        ),
+    ):
+        client = _plan_client(session, **overrides)
+        result = plan(client, diff)
+        assert (result.ok, result.validated) == (False, validated)
+        assert len(result.errors) == 1 and "NETCONF RPC Error" in result.errors[0]
+        assert "<hostname>r1</hostname>" in result.xml
+        names = [event[0] for event in client.events]
+        assert "commit" not in names
+        if validated != "syntax":
+            assert names[-2:] == ["discard_changes", "unlock"]
+
+    # test-only refused as such and no candidate to stage on: no verdict.
+    client = _plan_client(
+        session,
+        has_validate_1_1=True,
+        has_candidate=False,
+        edit=_raiser(_rpc_error("operation-not-supported")),
+    )
+    result = plan(client, diff)
+    assert (result.ok, result.validated) == (None, "none")
+    assert result.errors
+
+    # No <rpc-error>, no verdict: the session failed, and the caller must know.
+    client = _plan_client(session, edit=_raiser(RuntimeError("session is closed")))
+    with pytest.raises(RuntimeError, match="session is closed"):
+        plan(client, diff)
+
+
+def test_plan_xml_is_what_apply_sends(tmp_path):
+    """The printed message has the values in their wire form, prefixes bound."""
+    from lxml import etree  # ty: ignore[missing-module-member] - lxml ships no stubs
+
+    out = _gen_netconf(USER_ORDERED_YANG, "tuo", tmp_path)
+    session = _import(out, "session_manager")
+    sent = []
+
+    def edit(config, **kwargs):
+        sent.append(etree.tostring(config, pretty_print=True, encoding="unicode"))
+        return True
+
+    client = _plan_client(session, edit=edit)
+    diff = session.InstanceDiff({}, {"/tuo:top/algo": ([], ["tuo:aes"])}, {})
+    result = session.NetconfClient.plan(client, diff)
+    assert 'xmlns:tuo="urn:test:tuo"' in result.xml
+    assert session.NetconfClient.apply(client, diff) is True
+    assert sent == [result.xml, result.xml]
+
+
+def test_apply_without_a_candidate_locks_running(tmp_path):
+    """RFC 6241 Sec 8.5.1: lock running before writing it. A denied lock stops
+    the edit; a failed edit still releases the lock."""
+    out = _gen_netconf(INSTANCE_ID_YANG, "tid", tmp_path)
+    session = _import(out, "session_manager")
+    diff = session.InstanceDiff({"/tid:system/hostname": "r1"}, {}, {})
+    apply = session.NetconfClient.apply
+
+    def client_for(**overrides):
+        return _plan_client(
+            session, has_candidate=False, default_target="running", **overrides
+        )
+
+    client = client_for()
+    assert apply(client, diff) is True
+    assert [event[0] for event in client.events] == ["lock", "edit", "unlock"]
+    assert client.events[0][1] == client.events[2][1] == ("running",)
+    assert client.events[1][2] == {"target": "running", "commit": False}
+
+    client = client_for(lock=_raiser(_rpc_error("lock-denied")))
+    with pytest.raises(RuntimeError, match="lock-denied"):
+        apply(client, diff)
+    assert client.events == []
+
+    client = client_for(edit=_raiser(_rpc_error("operation-failed")))
+    with pytest.raises(RuntimeError, match="operation-failed"):
+        apply(client, diff)
+    assert [event[0] for event in client.events] == ["lock", "unlock"]
+
+
+def test_apply_commits_even_when_auto_commit_is_false(tmp_path):
+    """`plan` is expected first, so `apply` commits by default; auto_commit
     must not be able to commit before validation."""
     out = _gen_netconf(INSTANCE_ID_YANG, "tid", tmp_path)
     session = _import(out, "session_manager")
     client = _plan_client(session, auto_commit=False)
     diff = session.InstanceDiff({"/tid:system/hostname": "r1"}, {}, {})
 
-    assert session.NetconfClient.reconcile(client, diff) is True
+    assert session.NetconfClient.apply(client, diff) is True
 
     names = [event[0] for event in client.events]
     assert names[:3] == ["lock", "discard_changes", "edit"]

@@ -193,7 +193,7 @@ directly:
 | `commit()` / `discard_changes()` | no-ops returning `True` without `:candidate` |
 | `lock(target=None)` / `unlock(target=None)` | re-entrant within the session |
 | `rpc(rpc_xml)` | dispatch any RPC element; returns the reply root |
-| `plan(diff)` / `reconcile(diff)` | see [NETCONF transactions](netconf-transactions.md) |
+| `plan(diff)` / `apply(diff)` | see [NETCONF transactions](netconf-transactions.md) |
 
 On a device without NMDA, `retrieve()` refuses a **finite depth without a
 filter**, because RFC 6241 has no depth parameter and the read would return

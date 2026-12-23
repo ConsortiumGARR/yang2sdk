@@ -17,6 +17,64 @@ documented — a date-versioned scheme carries no compatibility promise.
   `.github/workflows/docs.yaml`, and the package metadata now carries the URL
   as `Documentation`. Zensical is pinned in a new `docs` dependency group, so
   it is never installed with the package.
+- **`print(diff)` is readable.** `InstanceDiff` prints one `+`, `~` or `-` line
+  per leaf; a node that is removed whole lists the leaves the diff knew of.
+
+### Changed
+
+- **NETCONF diffs follow `ordered-by`.** Leaf-lists used to be compared as
+  sequences whatever the model said, so a server returning a system-ordered one
+  in its own order was a change that never went away; lists in another order
+  were never a change at all. Order now counts only with `ordered-by user`
+  (RFC 7950 §7.7.7): a reordered list is a `~` keyed by the list, and the edit
+  places entries with `yang:insert` (§7.7.9, §7.8.6). A leaf-list edit no longer
+  removes and re-adds the values it keeps. The order is the maps' iteration
+  order: maps saved with `model_dump_instances_json()` need `sort_keys=False`.
+
+- **Breaking: NETCONF `reconcile()` is now `apply()`.** It never read the device
+  back or converged it; it applies a diff. There is no alias: rename the call
+  when you regenerate a client.
+- **NETCONF `apply()` locks `running` on a device without `:candidate`**
+  (RFC 6241 §7.5, §8.5.1). It used to write unlocked; a denied lock now raises
+  before anything is sent.
+  Exercised on a lab Groove G30 (lock, dry run, add and remove one leaf); the
+  candidate path (edit, validate, commit) on a lab GX G42.
+- **NETCONF `plan()` returns a rejection instead of raising it.** The result has
+  `ok=False`, the device's reasons in `errors` (always empty before) and the
+  XML, which used to be lost. A denied lock or a transport error still raises.
+
+### Fixed
+
+- **NETCONF diffs could remove a container nobody asked to remove.** When the
+  last mapped leaf of a container went, the whole container was removed, up to
+  the top-level node: with a map of `/demo:top/location` alone, dropping that
+  leaf sent `operation="remove"` on `/demo:top`. Only list entries and `presence`
+  containers are now removed as nodes (RFC 7950 §7.5.1, §7.8.2); the leaves of
+  any other container are removed one by one, which leaves the same
+  configuration when the maps are complete. Pinned by
+  `::test_a_removal_never_reaches_what_the_maps_do_not_cover` and
+  `::test_presence_containers_and_list_entries_are_removed_whole`.
+- **NETCONF `PlanResult.xml` was not always what was sent.** It was rendered
+  before identityref and instance-identifier values got their wire form and
+  prefixes. Pinned by `tests/test_matrix.py::test_plan_xml_is_what_apply_sends`.
+- **NETCONF `apply()` (was `reconcile()`) sent every list key twice.** `model_dump_instances()`
+  emits the key leaf beside its predicate, and `build_config()` rendered both,
+  so a new list entry went out as `<port><name>1</name><name>1</name>…`,
+  which is not a valid instance of a leaf. The key is now sent once, from the
+  predicate; a predicate and a key leaf that disagree raise `ValueError`.
+  Pinned by `tests/test_matrix.py::test_build_config_sends_each_list_key_once`.
+- **NETCONF `diff_instances()` asked to remove the key of an entry it kept.**
+  An intended map may omit the key leaves, but the running map always has them,
+  so they were classified as removals and sent as `operation="remove"` on the
+  key. They are no longer removals; a hand-built `Removal` of a key leaf raises
+  `ValueError`. Pinned by
+  `::test_diff_instances_never_removes_the_key_of_a_kept_entry`.
+- **NETCONF diffs failed on a `/` inside a key or leaf-list value.** Paths were
+  split on every `/`, so removing the last list entry keyed `ethernet-1/1`, or
+  adding `10.0.0.0/8` to a leaf-list, raised before anything was sent. All
+  paths now go through the one quote-aware parser. A leaf-list inside a removed
+  node is listed in that `Removal.leaves` instead of as a separate `~`. Pinned
+  by `::test_diff_and_edit_accept_a_slash_inside_a_predicate`.
 
 ## [2026.12.15] - 2026-12-15
 
